@@ -1,19 +1,19 @@
 use std::{
-    collections::HashMap,
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
 
-use bytes::Bytes;
-
 use log::debug;
 
 use crate::{
-    archiver::tree::{TreeType, Unbalanced},
+    archiver::{
+        listed_trees::LiveReadFailure,
+        tree::{TreeType, Unbalanced},
+    },
     backend::{decrypt::DecryptReadBackend, node::Node},
     blob::{
         DataId,
@@ -28,8 +28,27 @@ use crate::{
 /// in, its node, and what opens it if its content is to be read.
 pub(crate) type EntryWithParent<O> = (PathBuf, Node, (Option<O>, ParentResult<()>));
 
+/// What the parent search found for a directory.
+#[derive(Debug)]
+pub(crate) struct DirWithParent {
+    /// The matched parent subtree.
+    pub(crate) parent: ParentResult<TreeId>,
+    /// The parent's subtree, matched or not, if no live copy of it could be read. It travels
+    /// with its directory, so the tree archiver meets it at the same point of every walk.
+    pub(crate) failure: Option<LiveReadFailure>,
+}
+
+impl From<ParentResult<TreeId>> for DirWithParent {
+    fn from(parent: ParentResult<TreeId>) -> Self {
+        Self {
+            parent,
+            failure: None,
+        }
+    }
+}
+
 /// A walk item with the result of its parent search.
-pub(crate) type ItemWithParent<O> = TreeType<EntryWithParent<O>, ParentResult<TreeId>>;
+pub(crate) type ItemWithParent<O> = TreeType<EntryWithParent<O>, DirWithParent>;
 
 /// What a backup could not use of its parent, counted as it happens. A clone reads the same
 /// counts, so a caller can report them while the archive runs.
@@ -73,8 +92,8 @@ pub struct Parent {
     current: Option<StoredTree>,
     /// The frames of the enclosing directories, one per directory entered.
     stack: Vec<Option<StoredTree>>,
-    /// Parent trees no live copy of which could be read.
-    failures: LiveReadFailures,
+    /// The root, if no live copy of it could be read, until the tree archiver takes it.
+    pub(crate) root_failure: Option<LiveReadFailure>,
     /// Why the requested snapshot's root could not supply a baseline.
     pub(crate) root_error: Option<String>,
     /// Lookups that could not use a readable, decoded live tree, and entries that could not
@@ -83,63 +102,22 @@ pub struct Parent {
     pub(crate) counts: ParentCounts,
 }
 
-/// Tree ids the live index lists but whose every listed copy failed to read
-/// during this backup, with the exact bytes of a marked-pack copy if one read.
-///
-/// `has_tree` cannot be trusted for these ids: skipping the write would make
-/// the new snapshot reference an unreadable blob again. The tree archiver
-/// writes every such id it emits, and at the end writes the marked bytes of
-/// any it did not.
-///
-/// The marked bytes are kept whole and uncapped: they exist only for trees
-/// whose every live copy failed (a damaged repository or a failing store),
-/// bounded by the parent's tree count, and dropping them would turn a
-/// possible repair into an unrepaired tree.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct LiveReadFailures(Arc<Mutex<HashMap<TreeId, Option<Bytes>>>>);
-
-impl LiveReadFailures {
-    /// Each critical section is a single map operation, so a guard poisoned by a
-    /// panicking holder still holds a consistent map: recover it.
-    fn map(&self) -> MutexGuard<'_, HashMap<TreeId, Option<Bytes>>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    pub(crate) fn record(&self, id: TreeId, marked: Option<Bytes>) {
-        // Marked bytes once read stay for the run: a later lookup that reads
-        // nothing must not discard what an earlier skip needs for repair.
-        let mut map = self.map();
-        let slot = map.entry(id).or_default();
-        if slot.is_none() {
-            *slot = marked;
-        }
-        drop(map);
-    }
-
-    /// Whether every live copy of `id` failed to read.
-    pub(crate) fn contains(&self, id: &TreeId) -> bool {
-        self.map().contains_key(id)
-    }
-
-    /// Take every recorded failure.
-    pub(crate) fn take(&self) -> HashMap<TreeId, Option<Bytes>> {
-        std::mem::take(&mut *self.map())
-    }
-}
-
-/// Load a parent tree, keeping live-copy failures available for pack repair.
+/// Load a parent tree, with a failure of its live copies for the tree archiver to repair.
 /// A readable marked copy can supply a baseline even when the live read fails.
 fn load_parent_tree(
     be: &impl DecryptReadBackend,
     index: &impl ReadGlobalIndex,
-    failures: &LiveReadFailures,
     tree_id: TreeId,
-) -> (RusticResult<StoredTree>, bool) {
+) -> (RusticResult<StoredTree>, bool, Option<LiveReadFailure>) {
     let (tree, live) = StoredTree::parent_from_backend(be, index, tree_id);
     let degraded = tree.is_err() || !matches!(&live, LiveRead::Ok);
-    if let LiveRead::Failed { marked } = live {
-        failures.record(tree_id, marked);
-    }
+    let failure = match live {
+        LiveRead::Failed { marked } => Some(LiveReadFailure {
+            id: tree_id,
+            marked,
+        }),
+        LiveRead::Ok | LiveRead::NotListed => None,
+    };
     if let Ok(tree) = &tree
         && let Some(first) = tree.rejected().first()
     {
@@ -150,7 +128,7 @@ fn load_parent_tree(
             first.reason()
         );
     }
-    (tree, degraded)
+    (tree, degraded, failure)
 }
 
 /// Whether loading a tree failed on its content, after a copy was read and passed its id
@@ -219,19 +197,20 @@ impl Parent {
     /// Creates the parent of a backup from the root tree of its parent snapshot, if any.
     ///
     /// A root that cannot be read leaves the backup without a parent
-    /// ([`Parent::loaded_root`] is `None`); a failed live read of it is still recorded
-    /// in the [`LiveReadFailures`], so the tree archiver rewrites that tree if the
-    /// backup produces it again.
+    /// ([`Parent::loaded_root`] is `None`); a failed live read of it is still kept as
+    /// `root_failure`, so the tree archiver rewrites that tree if the backup produces it
+    /// again.
     pub(crate) fn new(
         be: &impl DecryptReadBackend,
         index: &impl ReadGlobalIndex,
         root: Option<TreeId>,
     ) -> Self {
-        let failures = LiveReadFailures::default();
+        let mut root_failure = None;
         let mut root_error = None;
         let counts = ParentCounts::default();
         let loaded = root.and_then(|id| {
-            let (tree, degraded) = load_parent_tree(be, index, &failures, id);
+            let (tree, degraded, failure) = load_parent_tree(be, index, id);
+            root_failure = failure;
             counts.tree_loaded(degraded);
             match tree {
                 Ok(tree) => {
@@ -249,16 +228,10 @@ impl Parent {
             root,
             current,
             stack: Vec::new(),
-            failures,
+            root_failure,
             root_error,
             counts,
         }
-    }
-
-    /// The trees this parent could not read from any live copy, shared with
-    /// the tree archiver so it writes them again.
-    pub(crate) fn live_read_failures(&self) -> LiveReadFailures {
-        self.failures.clone()
     }
 
     /// The id of the parent's root tree, if it was read: the baseline this backup
@@ -315,11 +288,13 @@ impl Parent {
         name: &OsStr,
         path: &Path,
         diagnostics: &dyn BackupDiagnostics,
-    ) -> Option<TreeId> {
+    ) -> (Option<TreeId>, Option<LiveReadFailure>) {
         let mut loaded = None;
+        let mut failure = None;
         if let Some(node) = self.p_node(name).filter(|node| node.is_dir()) {
             if let Some(id) = node.subtree {
-                let (tree, degraded) = load_parent_tree(be, index, &self.failures, id);
+                let (tree, degraded, failed) = load_parent_tree(be, index, id);
+                failure = failed;
                 self.counts.tree_loaded(degraded);
                 match tree {
                     Ok(tree) => {
@@ -351,7 +326,7 @@ impl Parent {
         let (id, current) = loaded.unzip();
         let old = std::mem::replace(&mut self.current, current);
         self.stack.push(old);
-        id
+        (id, failure)
     }
 
     /// Leaves the current directory, back to the frame `set_dir` saved.
@@ -393,15 +368,15 @@ impl Parent {
         let result = match item {
             TreeType::NewTree((path, node, tree)) => {
                 let matched = self.is_parent(&node, &tree).map(|_| ());
-                let subtree = self.set_dir(be, index, &tree, &path, diagnostics);
-                let parent_result = match matched {
+                let (subtree, failure) = self.set_dir(be, index, &tree, &path, diagnostics);
+                let parent = match matched {
                     ParentResult::Matched(()) => {
                         subtree.map_or(ParentResult::NotFound, ParentResult::Matched)
                     }
                     ParentResult::NotFound => ParentResult::NotFound,
                     ParentResult::NotMatched => ParentResult::NotMatched,
                 };
-                TreeType::NewTree((path, node, parent_result))
+                TreeType::NewTree((path, node, DirWithParent { parent, failure }))
             }
             TreeType::EndTree => {
                 self.finish_dir()?;
@@ -613,7 +588,7 @@ mod tests {
             root: None,
             current: Some(tree),
             stack: Vec::new(),
-            failures: LiveReadFailures::default(),
+            root_failure: None,
             root_error: None,
             counts: ParentCounts::default(),
         }
@@ -786,7 +761,14 @@ mod tests {
             let found = parent.process::<()>(repo.dbe(), &index, item, &diagnostics)?;
             assert!(matches!(
                 found,
-                TreeType::NewTree((_, _, ParentResult::NotFound))
+                TreeType::NewTree((
+                    _,
+                    _,
+                    DirWithParent {
+                        parent: ParentResult::NotFound,
+                        ..
+                    }
+                ))
             ));
             assert_eq!(parent.counts.tree_read_failures(), 1);
             let trees = diagnostics.undecodable_trees.lock().unwrap();

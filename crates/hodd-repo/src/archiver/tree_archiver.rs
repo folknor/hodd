@@ -1,5 +1,4 @@
 use std::{
-    collections::{HashMap, HashSet},
     num::NonZeroUsize,
     path::{Path, PathBuf},
 };
@@ -11,7 +10,8 @@ use log::{debug, trace};
 use crate::{
     archiver::{
         expected::ExpectedFiles,
-        parent::{LiveReadFailures, ParentResult},
+        listed_trees::{ListedTrees, LiveReadFailure},
+        parent::{DirWithParent, ParentResult},
         tree::{TreeType, Unbalanced},
     },
     backend::{decrypt::DecryptWriteBackend, node::Node},
@@ -25,13 +25,11 @@ use crate::{
     repofile::{RepoConfig, snapshotfile::SnapshotSummary},
 };
 
-use crate::parallelism::budget::MAX_SKIPPED_TREE_BYTES;
-
 /// A finished entry that is not a directory: the directory it is in, its node, the result of its
 /// parent search, and the bytes of content it stands for.
 pub(crate) type FinishedEntry = (PathBuf, Node, (ParentResult<()>, u64));
 
-pub(crate) type TreeItem = TreeType<FinishedEntry, ParentResult<TreeId>>;
+pub(crate) type TreeItem = TreeType<FinishedEntry, DirWithParent>;
 
 /// Assembles the snapshot's trees from the walk's tree markers and finished nodes, and
 /// packs each tree the index does not already hold (or that this backup could not read
@@ -51,22 +49,8 @@ pub(crate) struct TreeArchiver<'a, I: ReadGlobalIndex> {
     tree_packer: Packer,
     /// The summary of the snapshot.
     summary: SnapshotSummary,
-    /// Trees the parent could not read from any live copy.
-    failures: LiveReadFailures,
-    /// Ids written because they were in `failures`.
-    rewritten: HashSet<TreeId>,
-    /// Trees skipped because the index lists them, with rebuilt bytes where
-    /// the retention budget allowed.
-    ///
-    /// Backup-sized state on purpose: one entry per distinct skipped tree, the
-    /// same order as the tree entries the index already holds. No subset can be
-    /// dropped early, since a tree can enter `failures` after its skip (another
-    /// directory with the same content is archived first). Bounding it would
-    /// mean spilling membership and repair bytes to disk, not forgetting them.
-    skipped: HashMap<TreeId, Option<Bytes>>,
-    skipped_bytes: usize,
-    #[cfg(test)]
-    pub(super) skipped_tree_budget: usize,
+    /// Which trees are taken from the index, and which of them need a new copy.
+    pub(super) listed: ListedTrees,
     /// Files the caller wants to know to be in the tree; none unless set after `new`.
     pub(super) expected: ExpectedFiles,
     /// The backup's stop signal, for its observer.
@@ -88,7 +72,7 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
     /// * `indexer` - The indexer to write to.
     /// * `config` - The config file.
     /// * `summary` - The summary of the snapshot.
-    /// * `failures` - Trees the parent could not read from any live copy.
+    /// * `root_failure` - The parent's root, if no live copy of it could be read.
     /// * `cancel` - The backup's stop signal.
     /// * `compressors` - The tree packer's compression workers.
     ///
@@ -102,7 +86,7 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
         indexer: SharedIndexer<BE>,
         config: &RepoConfig,
         summary: SnapshotSummary,
-        failures: LiveReadFailures,
+        root_failure: Option<LiveReadFailure>,
         cancel: Cancel,
         compressors: NonZeroUsize,
     ) -> RusticResult<Self> {
@@ -119,18 +103,19 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
             compressors,
         )?;
 
+        let mut listed = ListedTrees::new(index);
+        if let Some(failure) = root_failure {
+            // Nothing is skipped yet, so there is nothing to repair.
+            _ = listed.fail(index, failure);
+        }
+
         Ok(Self {
             tree: Tree::new(),
             stack: Vec::new(),
             index,
             tree_packer,
             summary,
-            failures,
-            rewritten: HashSet::new(),
-            skipped: HashMap::new(),
-            skipped_bytes: 0,
-            #[cfg(test)]
-            skipped_tree_budget: MAX_SKIPPED_TREE_BYTES,
+            listed,
             expected: ExpectedFiles::default(),
             cancel,
         })
@@ -151,8 +136,14 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
             observer.tree_item(&item);
         }
         match item {
-            TreeType::NewTree((path, node, parent)) => {
+            TreeType::NewTree((path, node, DirWithParent { parent, failure })) => {
                 trace!("entering {}", path.display());
+                if let Some(failure) = failure {
+                    let id = failure.id;
+                    if let Some(tree) = self.listed.fail(self.index, failure) {
+                        self.write_tree(tree, id)?;
+                    }
+                }
                 // save current tree to the stack and start with an empty tree
                 let tree = std::mem::replace(&mut self.tree, Tree::new());
                 self.stack.push((path, node, parent, tree));
@@ -207,7 +198,7 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
     }
 
     /// Sorts and serializes the current tree, counts it in the summary, and packs it
-    /// unless the index already holds it (a listed tree is remembered for repair instead).
+    /// unless the index already holds it (see [`ListedTrees`]).
     ///
     /// # Arguments
     ///
@@ -259,69 +250,26 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
             }
         }
 
-        // The index listing a tree is not enough when this backup already
-        // failed to read every listed copy of it: write it again, or the new
-        // snapshot would reference the unreadable blob.
-        if self.failures.contains(&id) {
-            if self.rewritten.insert(id) {
-                if let Some(Some(retained)) = self.skipped.remove(&id) {
-                    self.skipped_bytes -= retained.len();
-                }
-                self.tree_packer
-                    .add(chunk.into(), id.into())
-                    .map_err(|_| Cancel::stopped())?;
-            }
-        } else if self.index.has_tree(&id) {
-            let retained = self.skipped.entry(id).or_insert(None);
-            #[cfg(test)]
-            let budget = self.skipped_tree_budget;
-            #[cfg(not(test))]
-            let budget = MAX_SKIPPED_TREE_BYTES;
-            if retained.is_none() && chunk.len() <= budget - self.skipped_bytes {
-                self.skipped_bytes += chunk.len();
-                *retained = Some(chunk.into_boxed_slice().into());
-            }
-        } else {
-            self.tree_packer
-                .add(chunk.into(), id.into())
-                .map_err(|_| Cancel::stopped())?;
+        if let Some(tree) = self.listed.emit(self.index, &id, chunk) {
+            self.write_tree(tree, id)?;
+        } else if let Some(observer) = self.cancel.observer() {
+            observer.trees_retained(self.listed.retained_bytes());
         }
         Ok(id)
     }
 
-    /// Handle trees skipped because the index listed them, whose every live
-    /// copy the parent failed to read only afterwards (another directory with
-    /// the same content was archived first). Use the retained rebuilt bytes,
-    /// or the exact bytes of a readable marked-pack copy.
-    ///
-    /// # Errors
-    ///
-    /// * If sending the message to the raw packer fails.
-    ///
-    /// # Returns
-    ///
-    /// The skipped ids left unrepaired: the tree still references them.
-    fn repair_skipped_failures(&mut self) -> RusticResult<Vec<TreeId>> {
-        let mut skipped = std::mem::take(&mut self.skipped);
-        let mut unrepaired = Vec::new();
-        for (id, marked) in self.failures.take() {
-            let Some(rebuilt) = skipped.remove(&id) else {
-                continue;
-            };
-            match rebuilt.or(marked) {
-                Some(data) => {
-                    self.tree_packer
-                        .add(data, id.into())
-                        .map_err(|_| Cancel::stopped())?;
-                }
-                None => unrepaired.push(id),
-            }
+    /// Packs a tree, unless this backup packed it before.
+    fn write_tree(&self, tree: Bytes, id: TreeId) -> RusticResult<()> {
+        if let Some(observer) = self.cancel.observer() {
+            // Writing a skipped tree frees its retained bytes.
+            observer.trees_retained(self.listed.retained_bytes());
         }
-        Ok(unrepaired)
+        self.tree_packer
+            .add(tree, id.into())
+            .map_err(|_| Cancel::stopped())
     }
 
-    /// Finishes the root tree, writes repairs for skipped trees that later failed to
-    /// read, and waits for the tree packer.
+    /// Finishes the root tree and waits for the tree packer.
     ///
     /// # Arguments
     ///
@@ -352,7 +300,7 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
         }
         let parent = parent_tree.map_or(ParentResult::NotFound, ParentResult::Matched);
         let id = self.backup_tree(&PathBuf::new(), &parent)?;
-        let unrepaired = self.repair_skipped_failures()?;
+        let unrepaired = self.listed.unrepaired();
         let stats = self.tree_packer.finalize()?;
         stats.apply(&mut self.summary, BlobType::Tree);
         self.summary.expected_files = self.expected.count();
@@ -440,14 +388,14 @@ mod tests {
                 Indexer::new(be).into_shared(),
                 repo.config(),
                 SnapshotSummary::default(),
-                LiveReadFailures::default(),
+                None,
                 Cancel::default(),
                 NonZeroUsize::MIN,
             )?;
             let added = markers.iter().try_for_each(|open| {
                 archiver.add(if *open {
                     let node = Node::new_node("a".as_ref(), NodeType::Dir, Metadata::default());
-                    TreeType::NewTree((PathBuf::from("a"), node, ParentResult::NotFound))
+                    TreeType::NewTree((PathBuf::from("a"), node, ParentResult::NotFound.into()))
                 } else {
                     TreeType::EndTree
                 })
@@ -479,7 +427,7 @@ mod tests {
         // Supply a matching parent id directly to drive the matched branch while the
         // (empty) index lacks that tree.
         let (_, root) = Tree::new().serialize().unwrap();
-        assert!(!repo.index().has_tree(&root));
+        assert_eq!(repo.index().tree_slot(&root), None);
 
         let be = repo.dbe().clone();
         let indexer = Indexer::new(be.clone()).into_shared();
@@ -489,7 +437,7 @@ mod tests {
             indexer.clone(),
             repo.config(),
             SnapshotSummary::default(),
-            LiveReadFailures::default(),
+            None,
             Cancel::default(),
             NonZeroUsize::MIN,
         )?;
@@ -501,7 +449,7 @@ mod tests {
         let repo = Repository::new(&opts, backend)
             .open(&creds)?
             .to_indexed_ids()?;
-        assert!(repo.index().has_tree(&root));
+        assert!(repo.index().tree_slot(&root).is_some());
         assert_eq!(repo.get_tree(&root)?.nodes().len(), 0);
         Ok(())
     }
@@ -527,7 +475,7 @@ mod tests {
     fn archive_root(
         repo: &TestRepo,
         parent: Option<TreeId>,
-        failures: &LiveReadFailures,
+        failure: Option<LiveReadFailure>,
     ) -> RusticResult<TreeId> {
         let be = repo.dbe().clone();
         let indexer = Indexer::new(be.clone()).into_shared();
@@ -537,7 +485,7 @@ mod tests {
             indexer.clone(),
             repo.config(),
             SnapshotSummary::default(),
-            failures.clone(),
+            failure,
             Cancel::default(),
             NonZeroUsize::MIN,
         )?;
@@ -561,7 +509,7 @@ mod tests {
     fn listed_but_unreadable_parent_tree_is_written_again() -> anyhow::Result<()> {
         let dir = hodd_test_fixture::TestDir::new()?;
         let (backend, repo) = test_repo(dir.path())?;
-        let root = archive_root(&repo, None, &LiveReadFailures::default())?;
+        let root = archive_root(&repo, None, None)?;
 
         let repo = reopen(&backend)?;
         let packs = tree_ids_packs(&repo, &root);
@@ -573,11 +521,12 @@ mod tests {
         ))?;
 
         // The parent cannot read the root, so the archiver gets no parent,
-        // rebuilds the same id, and must not trust `has_tree`.
-        let parent = Parent::new(repo.dbe(), repo.index(), Some(root));
+        // rebuilds the same id, and must not trust the index.
+        let mut parent = Parent::new(repo.dbe(), repo.index(), Some(root));
         assert_eq!(parent.loaded_root(), None);
-        assert!(parent.live_read_failures().contains(&root));
-        let id = archive_root(&repo, parent.loaded_root(), &parent.live_read_failures())?;
+        let failure = parent.root_failure.take();
+        assert_eq!(failure.as_ref().map(|failure| failure.id), Some(root));
+        let id = archive_root(&repo, parent.loaded_root(), failure)?;
         assert_eq!(id, root);
 
         let repo = reopen(&backend)?;
@@ -586,7 +535,7 @@ mod tests {
         assert_eq!(repo.get_tree(&root)?.nodes().len(), 0);
         let parent = Parent::new(repo.dbe(), repo.index(), Some(root));
         assert_eq!(parent.loaded_root(), Some(root));
-        assert!(!parent.live_read_failures().contains(&root));
+        assert!(parent.root_failure.is_none());
         Ok(())
     }
 
@@ -609,7 +558,7 @@ mod tests {
             indexer.clone(),
             repo.config(),
             SnapshotSummary::default(),
-            LiveReadFailures::default(),
+            None,
             Cancel::default(),
             NonZeroUsize::MIN,
         )?;
@@ -649,10 +598,6 @@ mod tests {
         anyhow::bail!("fixture tree has no pack to mark")
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one linear scenario shared by both repair sources"
-    )]
     fn assert_late_tree_repair(use_marked: bool) -> anyhow::Result<()> {
         use std::ffi::OsStr;
 
@@ -662,7 +607,7 @@ mod tests {
 
         let dir = hodd_test_fixture::TestDir::new()?;
         let (backend, repo) = test_repo(dir.path())?;
-        let empty = archive_root(&repo, None, &LiveReadFailures::default())?;
+        _ = archive_root(&repo, None, None)?;
         let file = Node::new_node(OsStr::new("child"), NodeType::File, Metadata::default());
         let mut tree = Tree::new();
         tree.add(file.clone());
@@ -686,7 +631,6 @@ mod tests {
         let old = &copies[0];
         let mut parent = Parent::new(repo.dbe(), repo.index(), Some(parent_root));
         assert_eq!(parent.loaded_root(), Some(parent_root));
-        let failures = parent.live_read_failures();
         let indexer = Indexer::new(repo.dbe().clone()).into_shared();
         let mut archiver = TreeArchiver::new(
             repo.dbe().clone(),
@@ -694,56 +638,48 @@ mod tests {
             indexer.clone(),
             repo.config(),
             SnapshotSummary::default(),
-            failures.clone(),
+            None,
             Cancel::default(),
             NonZeroUsize::MIN,
         )?;
         if use_marked {
-            archiver.skipped_tree_budget = expected.len();
-            archiver.add(TreeType::NewTree((
-                PathBuf::from("budget"),
-                Node::new_node(OsStr::new("budget"), NodeType::Dir, Metadata::default()),
-                ParentResult::NotFound,
-            )))?;
-            archiver.add(TreeType::EndTree)?;
-            assert!(archiver.skipped.get(&empty).unwrap().is_some());
+            archiver.listed.limit = 0;
         }
         let sub = PathBuf::from("sub");
         archiver.add(TreeType::NewTree((
             sub.clone(),
             Node::new_node(OsStr::new("sub"), NodeType::Dir, Metadata::default()),
-            ParentResult::NotFound,
+            ParentResult::NotFound.into(),
         )))?;
         archiver.add(TreeType::Other((sub, file, (ParentResult::NotFound, 0))))?;
         archiver.add(TreeType::EndTree)?;
 
         // Each case leaves exactly one repair source available. Both sources
         // must contain the same bytes because the tree id hashes its content.
-        let retained = archiver.skipped.get(&tree_id).unwrap();
-        assert_eq!(
-            retained.as_deref(),
-            (!use_marked).then_some(expected.as_slice())
-        );
+        assert_eq!(archiver.listed.retained_bytes() == 0, use_marked);
         repo.dbe().remove(FileType::Pack, &old.pack)?;
-        // The parent only looks up this subtree after the archiver has skipped it.
+        // The parent only looks up this subtree after the archiver has skipped it, for a
+        // directory whose own metadata changed and whose content will be another tree.
+        let mut changed = baseline;
+        changed.meta.size += 1;
         let found = parent.process::<()>(
             repo.dbe(),
             repo.index(),
             TreeType::NewTree((
                 PathBuf::from(baseline_name),
-                baseline,
+                changed,
                 baseline_name.to_owned(),
             )),
             &crate::diagnostics::Recorded::default(),
         )?;
-        assert!(match found {
-            TreeType::NewTree((_, _, ParentResult::Matched(id))) => use_marked && id == tree_id,
-            TreeType::NewTree((_, _, ParentResult::NotFound)) => !use_marked,
-            _ => false,
-        });
-        assert!(failures.contains(&tree_id));
-        // Another unsuccessful lookup must preserve any repair bytes already found.
-        failures.record(tree_id, None);
+        let TreeType::NewTree((path, node, dir)) = found else {
+            anyhow::bail!("expected the directory");
+        };
+        assert!(matches!(dir.parent, ParentResult::NotMatched));
+        let failure = dir.failure.as_ref().map(|failure| failure.id);
+        assert_eq!(failure, Some(tree_id));
+        archiver.add(TreeType::NewTree((path, node, dir)))?;
+        archiver.add(TreeType::EndTree)?;
         let (new_root, _, unrepaired) = archiver.finalize(None)?;
         assert_eq!(unrepaired, []);
         indexer.finalize()?;

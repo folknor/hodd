@@ -61,7 +61,7 @@ the ranked Brokkr wall includes supervisor startup, worker exit and final status
 `brokkr bench pipeline` builds the feature-gated `hodd-bench` binary. It calls
 the production archiver, data and tree packers, indexer and pack writers through
 a synthetic `ReadSource` and a counting backend. The backend counts accepted
-writes and drops their payloads. No filesystem source or repository participates.
+writes and drops their payloads; the `unchanged` scenario keeps the index files. No filesystem source or repository participates.
 The driver prepares a frozen xorshift64 byte template and uses a fixed Rabin
 polynomial. The source copies from the shared template and inserts the file
 number at each 4 KiB page, keeping chunks distinct across files. The recipe
@@ -74,7 +74,9 @@ JSON object with the same fields and types, so a second consumer can read it
 without Lua. It must pass eight cycles explicitly to match the slow-sink
 harness default. Data pack targets and limits are 1 MiB. The default
 `pipeline-v1` fixture is flat. The `nested-v1` fixture builds a tree per
-file and uses fixed 4 KiB tree packs. A pack can exceed the target by the
+file and uses fixed 4 KiB tree packs. The `budget-v1` fixture has production 128 MiB
+data packs, fixed 1 MiB chunks, three long files side by side in the root and short ones
+in directories of their own. A pack can exceed the target by the
 blob that triggers its save.
 
 | Scenario | Workload |
@@ -83,6 +85,8 @@ blob that triggers its save.
 | `slow-head` | Stall the first file's first read by the recipe's 50 ms. |
 | `slow-sink` | Delay each data pack write by 50 ms. |
 | `cancel` | Hold the first data pack write until the writer has one pack queued and a second sender entering or blocked in its send. Inject a backend failure at that point. The gate has a 10-second watchdog. |
+| `stalled` | Hold a data pack write until the data packer is full, then a tree pack write until the tree packer is. Each gate checks the number of blobs and packs in every slot the payload budget counts, and fails the run on any other. Needs `budget-v1`. |
+| `unchanged` | Archive the source twice, the second time over the index the first wrote, so every tree is skipped. Only the second archive is measured. |
 
 The measured child reports internal archive wall from archiver construction to
 return, after its scoped work and pack writers are joined. Brokkr ranks the
@@ -105,12 +109,14 @@ as completed at the external yield edge while the newly admitted item finishes.
 Consequently the completed-before-yield peak can exceed the configured window
 by one. The cancel smoke run observed this on the two-reader file map.
 
-Reported bytes cover plaintext compression inputs, encoded outputs,
-file chunk-ID vector capacity at the map output, and pack payloads from actor
-send through backend return. The combined peak is simultaneous across these
+Since pipeline version 4 the reported bytes cover blobs from the packer's input on,
+encoded outputs, the packs being assembled, pack payloads from actor send through
+backend return, skipped trees retained for repair, and file chunk-ID vector capacity at
+the map output. Earlier versions began at the compressor's input and left out the pack
+being assembled and the retained trees, so their peaks are not comparable. The combined peak is simultaneous across these
 boundaries. It excludes the synthetic source template, allocations inside
-transforms, codec scratch, pre-map readahead, the assembling pack before actor
-send, and nodes accumulated in the tree consumer. During compression the
+transforms, codec scratch, chunks a reader has not offered to the packer yet, and nodes
+accumulated in the tree consumer. During compression the
 ticket accounts for the input up to the completion edge. This is retained
 payload accounting at observed edges. The sink uses a shared mutex to update
 occupancy and simultaneous high water. Use the same accounting on both
@@ -648,6 +654,31 @@ slow-head ran in 6.667 s and 6.742 s, with paired medians of -3.17% and
 The 3-reader, 3-compressor split recovered the flat throughput, with
 retained payload 25.7% below the historical pariter peak. It is the chosen
 default on hosts with four or more logical cores.
+
+## The payload budget against measured peaks
+
+Every pipeline run evaluates the equation in `parallelism/budget.rs` for the largest blobs
+and the pack target it saw, and fails if the pipeline held more. Measured on 2026-12-31 with
+pipeline version 4, one run each, on a host with 24 logical cores that other builds shared.
+Peak RSS is counted from the start of the measured archive.
+
+| Fixture and scenario | Payload peak (bytes) | Budget of both packers (bytes) | Retained trees (bytes) | Peak pending index entries | Peak RSS (bytes) | Run |
+|---|---:|---:|---:|---:|---:|---|
+| `budget-v1` stalled | 412,131,440 | 422,518,822 | 0 | 1,424 | 450,879,488 | `77be5c9d` |
+| `nested-v1` slow-sink | 14,372,218 | 39,602,688 | 0 | 783 | 94,109,696 | `f7b7d25c` |
+| `nested-v1` slow-head | 6,314,993 | 45,993,974 | 0 | 6,264 | 87,216,128 | `0f9047e7` |
+| `nested-v1` unchanged | 1,147,410 | 5,618,232 | 1,147,410 | 0 | 62,562,304 | `cc5c77e9` |
+
+The stalled data packer held five blobs before the compressors, three compressed ones, one
+handed on and three packs: 98% of its budget of 420,661,028 bytes. Peak RSS was 38.7 MB above
+the payload. The nested runs stay further below because the budget takes every blob to be as
+large as the largest one. A stalled first file adds no payload, since file results hold only
+chunk IDs.
+
+The set of admitted IDs is outside the payload. With 3.6 million random IDs a `BTreeSet`
+took 53 bytes for each at rest and at its peak, a `HashSet` 38 at rest and 57 while it last
+grew. Seventy thousand IDs later the hash set doubles its table. By its layout that takes
+it to about 75 bytes for each ID at rest and 113 while growing.
 
 ## Registry conventions
 

@@ -193,11 +193,11 @@ impl StoredTree {
 pub(crate) enum LiveRead {
     /// A live copy passed its id check.
     Ok,
-    /// The live index lists no copy, so `has_tree` is false and a backup
+    /// The live index lists no copy, so a backup
     /// writes the tree anyway.
     NotListed,
     /// The live index lists the tree, but no listed copy could be read. A
-    /// backup must not skip writing this id because `has_tree` says so.
+    /// backup must not skip writing this id because the index lists it.
     /// `marked` holds the exact bytes if a marked-pack copy passed its id
     /// check, so the tree can be written again even if the backup does not
     /// rebuild it.

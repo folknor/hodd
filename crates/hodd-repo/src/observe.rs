@@ -53,6 +53,9 @@ pub(crate) enum State {
 pub(crate) trait Ticket: Send {
     /// The item moved to `state`, holding `bytes` if given, else what it held before.
     fn transition(&mut self, state: State, bytes: Option<usize>);
+    /// The item, a stored blob, became part of the pack being assembled for its type. The
+    /// pack leaves assembly when it is offered to its writer's stage.
+    fn pack(self: Box<Self>);
     /// The item left the stage: consumed, or `dropped` unconsumed.
     fn release(self: Box<Self>, dropped: bool);
 }
@@ -75,16 +78,30 @@ pub(crate) trait Observer: Send + Sync {
     fn chunk_read(&self, _bytes: u64) {}
     /// The tree assembler received `_item`, before it is applied.
     fn tree_item(&self, _item: &TreeItem) {}
+    /// The skipped trees retained for repair now take `_bytes`.
+    fn trees_retained(&self, _bytes: usize) {}
+    /// `_blobs` of written packs are not in a saved index yet, those being uploaded included.
+    fn index_pending(&self, _blobs: usize) {}
     /// The source walk ended, completely or not.
     fn walk_finished(&self) {}
     /// The archive is returning with every stage joined; `_stopped` if the backup was stopped.
     fn archive_returning(&self, _stopped: bool) {}
 }
 
-/// Releases a ticket exactly once: when taken by [`Work::consume`], or as dropped.
-struct Guard(Option<Box<dyn Ticket>>);
+/// Releases a ticket exactly once: when taken by [`Work::consume`] or [`Ticketed::pack`], or
+/// as dropped.
+pub(crate) struct Ticketed(Option<Box<dyn Ticket>>);
 
-impl Drop for Guard {
+impl Ticketed {
+    /// Reports the item's move into the pack being assembled.
+    pub(crate) fn pack(mut self) {
+        if let Some(ticket) = self.0.take() {
+            ticket.pack();
+        }
+    }
+}
+
+impl Drop for Ticketed {
     fn drop(&mut self) {
         if let Some(ticket) = self.0.take() {
             ticket.release(true);
@@ -96,7 +113,7 @@ impl Drop for Guard {
 /// `Work` releases the ticket as dropped.
 pub(crate) struct Work<T> {
     item: T,
-    ticket: Guard,
+    ticket: Ticketed,
 }
 
 impl<T> Work<T> {
@@ -109,8 +126,17 @@ impl<T> Work<T> {
     ) -> Self {
         Self {
             item,
-            ticket: Guard(observer.and_then(|observer| observer.track(stage, bytes))),
+            ticket: Ticketed(observer.and_then(|observer| observer.track(stage, bytes))),
         }
+    }
+
+    pub(crate) const fn item(&self) -> &T {
+        &self.item
+    }
+
+    /// Takes the item apart from its ticket, for a consumer that decides what becomes of it.
+    pub(crate) fn split(self) -> (T, Ticketed) {
+        (self.item, self.ticket)
     }
 
     /// Transforms the item, reporting the run and the output's `bytes`.

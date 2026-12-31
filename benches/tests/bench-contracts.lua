@@ -58,7 +58,7 @@ test("backup stops after a failed measured child", function()
 end)
 
 test("pipeline measures each scenario and records its report", function()
-    for _, scenario in ipairs({"steady", "slow-head", "slow-sink", "cancel"}) do
+    for _, scenario in ipairs({"steady", "slow-head", "slow-sink", "cancel", "stalled", "unchanged"}) do
         local r = run {
             bench = "pipeline",
             params = {"--scenario", scenario, "--cycles", "1"},

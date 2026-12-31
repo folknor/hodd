@@ -38,7 +38,10 @@ in this directory, copied from upstream). hodd's changes are under the same term
 
 - The optional `bench-harness` feature drives the production archiver and packers with
   a synthetic source and a counting backend. Each run starts with an empty index
-  and no parent, and calls the archiver directly.
+  and no parent, and calls the archiver directly; the `unchanged` scenario then archives
+  the source again over the index it wrote. Every run fails if the pipeline held more
+  payload or pending index entries than `parallelism/budget.rs` allows, and `stalled`
+  checks each queue slot the budget counts.
 
 - Tests use named cases, ordinary tables, a scripted backend that records calls in
   arrival order and runs callbacks independently, and plain-text tree and chunk
@@ -441,18 +444,20 @@ in this directory, copied from upstream). hodd's changes are under the same term
   id prevents reusing the parent node, even when file ids, sizes and timestamps match.
 - A parent-matched directory is no longer assumed present: `backup_tree` still writes the
   rebuilt tree when the index lacks it. When a backup fails to read every live copy of a
-  parent tree, each later emission of that id is written again regardless of `has_tree`.
+  parent tree, each later emission of that id is written again although the index lists it.
   Backups retain up to 64 MiB of rebuilt tree payloads to repair trees found unreadable
-  later in the same run: an emission skipped before the failure was seen is written at
-  the end from its retained bytes, or else from a marked-pack copy's bytes if one read;
+  later in the same run: an emission skipped before the failure was met is written
+  from its retained bytes, or else from a marked-pack copy's bytes if one read;
   the snapshot records any trees left unrepaired, and the backup warns that its tree
   still references them. Trees never read during the backup are trusted to the index, like
   data blobs; finding those is a repository check's job. A matched directory node
   without a subtree counts as new instead of panicking.
-- `TreeArchiver::skipped` tracks every distinct skipped tree for the backup, since a
-  live read can fail after the tree was skipped. `LiveReadFailures` keeps whole marked
-  tree payloads without a byte cap so they remain available for repair when every live
-  copy fails.
+- `ListedTrees` (`src/archiver/listed_trees.rs`) owns this. It keeps one bit for each tree
+  entry of the loaded index, set while the snapshot relies on a listed copy, since a live
+  read can fail after the tree was skipped. A failed lookup travels with the directory whose
+  parent search met it, so a repair depends only on the order of the walk. The bytes of a
+  marked copy are used or dropped when that directory reaches the tree archiver, because any
+  later emission of a failed tree is written from its rebuilt bytes.
 - Backups record the number of distinct unrepaired tree references in
   `summary.unrepaired_trees` and mark affected snapshots with `hodd-unrepaired-trees`. The
   count is omitted when zero.
@@ -530,7 +535,7 @@ in this directory, copied from upstream). hodd's changes are under the same term
   packer. `Packer` and `FileArchiver` are no longer `Clone`, and the pack id is hashed by
   the packer thread, not the writer. Packer and archiver construction can fail if a
   worker thread cannot start. Packer and shared-indexer locks recover poisoned guards. Each packer
-  alone decides whether a blob is already stored in this backup: a hash set of every id it admitted,
+  alone decides whether a blob is already stored in this backup: a set of every id it admitted,
   kept across pack boundaries, replaces upstream's check of the current pack plus the
   shared indexer's set of written ids. Upstream left a window (a pack handed to the
   writer but not yet indexed) where a blob was stored twice, and its indexer set ignored

@@ -1,5 +1,6 @@
 pub(crate) mod expected;
 pub(crate) mod file_archiver;
+pub(crate) mod listed_trees;
 pub(crate) mod parent;
 pub(crate) mod tree;
 pub(crate) mod tree_archiver;
@@ -254,7 +255,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         widths: Parallelism,
     ) -> RusticResult<Self> {
         let chunker = config.chunker().for_backup()?;
-        let indexer = Indexer::new(be.clone()).into_shared();
+        let indexer = Indexer::observed(be.clone(), cancel.clone()).into_shared();
         let mut summary = snap.summary.take().unwrap_or_default();
         summary.backup_start = crate::repofile::snapshotfile::now_utc();
         let backup_started = Instant::now();
@@ -274,7 +275,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
             indexer.clone(),
             config,
             summary,
-            parent.live_read_failures(),
+            parent.root_failure.take(),
             cancel.clone(),
             widths.compressors(BlobType::Tree),
         )?;
@@ -1719,7 +1720,7 @@ mod tests {
                 Cancel::observed(Some(Arc::new(SignalNext(Mutex::new(signal))))),
                 Parallelism::for_cores(cores),
             )?;
-            archiver.tree_archiver.skipped_tree_budget = 0;
+            archiver.tree_archiver.listed.limit = 0;
             // An unchanged `b` writes the tree again, which repairs `a` too.
             let paths = vec!["a", "a/x.f", "next.f", "b", last];
             let snap = archiver.archive(

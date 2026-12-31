@@ -61,7 +61,7 @@ pub(crate) struct TypeIndexCollector {
 /// ([`ReadIndex::get_marked_trees`]), tried only after every live copy
 /// failed: a parent read from a marked pack still
 /// passes every reuse decision through the live index (`has_data` for file
-/// content, `has_tree` before a tree is skipped), so it saves re-reading
+/// content, `tree_slot` before a tree is skipped), so it saves re-reading
 /// source files without letting a snapshot rely on the marked pack. Data
 /// blobs of marked packs are not kept, since no reader may use them.
 #[derive(Default, Debug)]
@@ -272,6 +272,22 @@ impl ReadIndex for Index {
             .map(|e| e.len);
         let first = lens.next()??;
         lens.all(|len| len == Some(first)).then_some(first)
+    }
+
+    fn tree_slot(&self, id: &TreeId) -> Option<usize> {
+        let EntriesVariants::FullEntries(entries) = &self.types[BlobType::Tree].entries else {
+            return None;
+        };
+        let id = BlobId::from(**id);
+        let slot = entries.partition_point(|e| e.id < id);
+        (entries.get(slot)?.id == id).then_some(slot)
+    }
+
+    fn tree_slots(&self) -> usize {
+        match &self.types[BlobType::Tree].entries {
+            EntriesVariants::FullEntries(entries) => entries.len(),
+            EntriesVariants::Data(_) => 0,
+        }
     }
 
     fn get_marked_trees(&self, id: &TreeId) -> Vec<IndexEntry> {

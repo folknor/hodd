@@ -7,6 +7,7 @@ use std::{
 use crate::blob::{BlobId, BlobType};
 use crate::{
     backend::decrypt::DecryptWriteBackend,
+    blob::packer::Cancel,
     error::RusticResult,
     parallelism::budget::PERSISTENCE_STAGE_AGE,
     repofile::indexfile::{IndexFile, IndexPack},
@@ -30,6 +31,7 @@ impl<BE: DecryptWriteBackend> SharedIndexer<BE> {
                 .unwrap_or_else(PoisonError::into_inner);
             pending.count += pack.blobs.len();
             pending.file.add(pack);
+            self.0.report_pending(&pending);
             pending.should_save()
         };
         if should_save {
@@ -59,7 +61,6 @@ impl<BE: DecryptWriteBackend> SharedIndexer<BE> {
 }
 
 /// Collects written packs and saves their index.
-#[derive(Debug)]
 pub(crate) struct Indexer<BE: DecryptWriteBackend> {
     be: BE,
     pending: Mutex<PendingIndex>,
@@ -67,20 +68,34 @@ pub(crate) struct Indexer<BE: DecryptWriteBackend> {
     // Writers can append during an upload. Reaching the next save threshold applies
     // backpressure to bound the backlog during a slow upload.
     upload: Mutex<()>,
+    /// The backup's stop signal, for its observer.
+    cancel: Cancel,
+}
+
+impl<BE: DecryptWriteBackend + std::fmt::Debug> std::fmt::Debug for Indexer<BE> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Indexer")
+            .field("be", &self.be)
+            .field("pending", &self.pending)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
 struct PendingIndex {
     file: IndexFile,
     count: usize,
+    /// Blobs of the batch being uploaded.
+    uploading: usize,
     created: Instant,
 }
 
 impl PendingIndex {
-    fn new() -> Self {
+    fn new(uploading: usize) -> Self {
         Self {
             file: IndexFile::default(),
             count: 0,
+            uploading,
             created: Instant::now(),
         }
     }
@@ -98,11 +113,24 @@ impl PendingIndex {
 }
 
 impl<BE: DecryptWriteBackend> Indexer<BE> {
+    #[cfg(any(test, feature = "verify-pipelines"))]
     pub fn new(be: BE) -> Self {
+        Self::observed(be, Cancel::default())
+    }
+
+    /// An indexer that reports to the observer of `cancel`, if any.
+    pub fn observed(be: BE, cancel: Cancel) -> Self {
         Self {
             be,
-            pending: Mutex::new(PendingIndex::new()),
+            pending: Mutex::new(PendingIndex::new(0)),
             upload: Mutex::new(()),
+            cancel,
+        }
+    }
+
+    fn report_pending(&self, pending: &PendingIndex) {
+        if let Some(observer) = self.cancel.observer() {
+            observer.index_pending(pending.count + pending.uploading);
         }
     }
 
@@ -118,7 +146,8 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
             if !force && !pending.should_save() {
                 return Ok(());
             }
-            std::mem::replace(&mut *pending, PendingIndex::new())
+            let uploading = pending.count;
+            std::mem::replace(&mut *pending, PendingIndex::new(uploading))
         };
 
         // Only packs whose backend writes succeeded are added by the pack writers.
@@ -134,6 +163,10 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
             drop(pending);
             return Err(err);
         }
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        pending.uploading = 0;
+        self.report_pending(&pending);
+        drop(pending);
         Ok(())
     }
 }
@@ -181,9 +214,9 @@ mod tests {
     /// bound is wrong.
     #[test]
     fn the_largest_index_is_far_below_the_limit_of_coming_restic_releases() -> anyhow::Result<()> {
-        use crate::{blob::packer::PACK_BLOB_LIMIT, units::MIB_USIZE};
+        use crate::{parallelism::budget::MAX_PENDING_INDEX_BLOBS, units::MIB_USIZE};
 
-        let blobs = 2 * (INDEX_BATCH_BLOB_THRESHOLD - 1 + 2 * usize::try_from(PACK_BLOB_LIMIT)?);
+        let blobs = MAX_PENDING_INDEX_BLOBS;
         // Every blob in a pack of its own, with the longest numbers and timestamp.
         let mut pack = IndexPack {
             time: Some("2026-12-31T23:59:59.999999999Z".parse()?),

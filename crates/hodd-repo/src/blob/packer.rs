@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::BTreeSet,
     num::{NonZeroU32, NonZeroUsize, TryFromIntError},
     panic::resume_unwind,
     sync::{
@@ -20,7 +20,7 @@ use crate::{
     crypto::CryptoKey,
     error::{ErrorKind, RusticError, RusticResult},
     index::indexer::SharedIndexer,
-    observe::{Observer, Stage, Work},
+    observe::{Observer, Stage, Ticketed, Work},
     parallelism::budget::{PERSISTENCE_STAGE_AGE, RENDEZVOUS_CAPACITY},
     repofile::{
         indexfile::IndexPack,
@@ -316,7 +316,9 @@ pub(crate) const PACK_WRITER_QUEUE: usize = 1;
 #[allow(missing_debug_implementations)]
 pub struct Packer {
     /// The sender to send blobs to the raw packer; `None` once closed.
-    sender: Option<SyncSender<(Bytes, BlobId)>>,
+    sender: Option<SyncSender<Work<(Bytes, BlobId)>>>,
+    /// The stage its blobs are reported under.
+    stage: Stage,
     /// The packer thread; `None` once joined.
     thread: Option<JoinHandle<RusticResult<PackerStats>>>,
     /// Set when the packer is dropped without `finalize`.
@@ -379,6 +381,10 @@ impl Packer {
         )?;
         let admitted_ids = raw_packer.basic.ids.clone();
 
+        let stage = match blob_type {
+            BlobType::Data => Stage::Data,
+            BlobType::Tree => Stage::Trees,
+        };
         let (tx, rx) = sync_channel(RENDEZVOUS_CAPACITY);
         let thread_aborted = aborted.clone();
         let thread_cancel = cancel.clone();
@@ -389,26 +395,18 @@ impl Packer {
                 let aborted = thread_aborted;
                 let cancel = thread_cancel;
                 let _guard = crate::pipeline::StopOnPanic(&cancel);
-                let stage = match blob_type {
-                    BlobType::Data => Stage::Data,
-                    BlobType::Tree => Stage::Trees,
-                };
                 let status = crate::pipeline::run(&cancel, Some(&aborted), |pipeline| {
                     let iter = pipeline
                         .readahead(rx.into_iter(), RENDEZVOUS_CAPACITY)
                         // An early skip before compression. `add_raw` makes the decision;
                         // a blob admitted after this check is dropped there.
-                        .filter(|(_, id)| {
+                        .filter(|blob: &Work<(Bytes, BlobId)>| {
                             !admitted_ids
                                 .read()
                                 .unwrap_or_else(PoisonError::into_inner)
-                                .contains(id)
+                                .contains(&blob.item().1)
                         });
                     let iter = pipeline.readahead(iter, RENDEZVOUS_CAPACITY);
-                    let iter = iter.map(|item: (Bytes, BlobId)| {
-                        let bytes = item.0.len();
-                        Work::track(cancel.observer(), stage, item, bytes)
-                    });
                     let iter = pipeline.ordered_map(
                         iter,
                         compressors,
@@ -420,10 +418,8 @@ impl Packer {
                         },
                         Work::yielded,
                     );
-                    let mut output = pipeline
-                        .readahead(iter, RENDEZVOUS_CAPACITY)
-                        .map(Work::consume);
-                    output.try_for_each(|item: Result<_, Cancelled>| -> Result<(), Cancelled> {
+                    let mut output = pipeline.readahead(iter, RENDEZVOUS_CAPACITY);
+                    output.try_for_each(|blob| -> Result<(), Cancelled> {
                         // a dropped packer discards what is still in its pipeline
                         if aborted.load(Ordering::SeqCst) {
                             return Ok(());
@@ -431,9 +427,10 @@ impl Packer {
                         if cancel.is_set() {
                             return Err(Cancelled);
                         }
-                        let (data, id, data_len, ul) = item?;
+                        let (blob, ticket) = blob.split();
+                        let (data, id, data_len, ul) = blob?;
                         raw_packer
-                            .add_raw(data.into(), &id, data_len, ul)
+                            .add_raw(data.into(), &id, data_len, ul, ticket)
                             .map_err(|err| {
                                 cancel.fail(err);
                                 Cancelled
@@ -469,6 +466,7 @@ impl Packer {
 
         Ok(Self {
             sender: Some(tx),
+            stage,
             thread: Some(thread),
             aborted,
             cancel,
@@ -491,15 +489,17 @@ impl Packer {
             return Err(Cancelled);
         }
         let sender = self.sender.as_ref().ok_or(Cancelled)?;
-        sender.send((data, id)).map_err(|err| {
+        // From here until its pack is written, an observer sees the blob's bytes.
+        let bytes = data.len();
+        let blob = Work::track(self.cancel.observer(), self.stage, (data, id), bytes);
+        sender.send(blob).map_err(|_| {
             if self.cancel.is_set() {
                 return Cancelled;
             }
             self.cancel.fail(
-                RusticError::with_source(
+                RusticError::new(
                     ErrorKind::Internal,
                     "Sending blob to packer failed: `id`: `{id}`",
-                    err,
                 )
                 .ask_report()
                 .attach_context("id", id.to_hex().to_string()),
@@ -692,6 +692,7 @@ impl<BE: DecryptWriteBackend> RawPacker<BE> {
     /// * `id` - The blob id
     /// * `data_len` - The length of the blob data
     /// * `uncompressed_length` - The length of the blob data before compression
+    /// * `ticket` - Follows the blob into the pack
     ///
     /// # Errors
     ///
@@ -702,13 +703,18 @@ impl<BE: DecryptWriteBackend> RawPacker<BE> {
         id: &BlobId,
         data_len: u64,
         uncompressed_length: Option<NonZeroU32>,
+        ticket: Ticketed,
     ) -> RusticResult<()> {
         let admitted = self
             .basic
             .add_raw(data, id, data_len, uncompressed_length)?;
 
         // a dropped duplicate leaves the pack as it was, which may be empty
-        if admitted && self.basic.should_save() {
+        if !admitted {
+            return Ok(());
+        }
+        ticket.pack();
+        if self.basic.should_save() {
             self.save()?;
         }
         Ok(())
@@ -762,7 +768,14 @@ pub(crate) struct BasicPacker {
     /// and a data blob whose bytes equal a tree blob's must still be stored as data.
     /// Only the filter reads this concurrently. The consumer alone admits ids, and
     /// pack assembly, hashing and queue sends never hold the ids lock.
-    ids: Arc<RwLock<HashSet<BlobId>>>,
+    ///
+    /// The set grows with what the backup adds, about 55 bytes for each id, on purpose.
+    /// Forgetting ids would store blobs twice. A set on disk would lower the peak of a backup
+    /// that adds many blobs, at the price of scratch files and lookups on the server, but
+    /// memory would still grow with the repository, whose loaded index holds an entry for
+    /// every blob. The next backup loads these ids there too. A tree set does without the
+    /// spare capacity and the second table a hash set needs whenever it doubles.
+    ids: Arc<RwLock<BTreeSet<BlobId>>>,
     /// The pack sizer
     pack_sizer: PackSizer,
     /// The packer stats

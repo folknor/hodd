@@ -78,18 +78,13 @@ pub trait ReadIndex {
     /// * `id` - The id of the blob
     fn has(&self, tpe: BlobType, id: &BlobId) -> bool;
 
-    /// Check if the index contains the given tree
-    ///
-    /// # Arguments
-    ///
-    /// * `id` - The id of the tree
-    ///
-    /// # Returns
-    ///
-    /// `true` if the index contains the tree otherwise `false`
-    fn has_tree(&self, id: &TreeId) -> bool {
-        self.has(BlobType::Tree, &BlobId::from(**id))
-    }
+    /// The position of a tree among the live tree entries, or `None` if the index lacks it. It
+    /// is below [`tree_slots`](Self::tree_slots), the same for every entry of the tree, and
+    /// fixed for the life of the index.
+    fn tree_slot(&self, id: &TreeId) -> Option<usize>;
+
+    /// The number of live tree entries.
+    fn tree_slots(&self) -> usize;
 
     /// Locations of a tree in packs a pruner has marked for deletion or
     /// recovery, to read a backup's parent from when no live copy reads.
@@ -98,7 +93,7 @@ pub trait ReadIndex {
     /// marked for deletion may already be gone, and stock restic does not see
     /// marked packs. Use it only where every decision taken from the tree's
     /// content is checked against the live index again (parent reuse checks
-    /// `has_data`/`has_tree`), never for dedupe or for checking a committed
+    /// `has_data`/`tree_slot`), never for dedupe or for checking a committed
     /// snapshot.
     fn get_marked_trees(&self, _id: &TreeId) -> Vec<IndexEntry> {
         Vec::new()
@@ -194,6 +189,14 @@ impl ReadIndex for GlobalIndex {
 
     fn data_len(&self, id: &DataId) -> Option<NonZeroU32> {
         self.index.data_len(id)
+    }
+
+    fn tree_slot(&self, id: &TreeId) -> Option<usize> {
+        self.index.tree_slot(id)
+    }
+
+    fn tree_slots(&self) -> usize {
+        self.index.tree_slots()
     }
 
     fn get_marked_trees(&self, id: &TreeId) -> Vec<IndexEntry> {
