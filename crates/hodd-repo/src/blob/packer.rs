@@ -207,7 +207,7 @@ pub(crate) struct Cancelled;
 
 impl Cancel {
     /// A stop signal for a backup watched by `observer`; `None` watches nothing.
-    #[cfg(any(test, feature = "verify-pipelines", feature = "bench-harness"))]
+    #[cfg(any(test, feature = "bench-harness"))]
     pub(crate) fn observed(observer: Option<Arc<dyn Observer>>) -> Self {
         Self::with_cancellation(observer, ArchiveCancellation::default())
     }

@@ -44,13 +44,13 @@ features = ["hodd-vss/fault-injection", "hodd/test-seams"]
 # workspace (package mode requires an explicit list in any case).
 [[lint_sweep]]
 name = "windows-msvc-shipped"
-packages = ["hodd-vss", "hodd-repo", "hodd-source", "hodd"]
+packages = ["hodd-vss", "hodd-scrypt", "hodd-repo", "hodd-source", "hodd"]
 feature_unification = "package"
 target = "x86_64-pc-windows-msvc"
 
 # The gremlin scan reads no other script or pin format on its own.
 [gremlins]
-include = ["**/*.ps1", "**/*.psd1", "**/*.env", "**/*.lua"]
+include = ["**/*.ps1", "**/*.psm1", "**/*.psd1", "**/*.env", "**/*.lua"]
 
 # The tools are pinned in scripts/lint-versions.env and fetched by scripts/fetch-lint-tools.sh.
 # A missing one fails its check. lint-powershell.ps1 says what the PowerShell lint covers.
@@ -125,7 +125,7 @@ message = "use the verbatim and NT path helpers in hodd_vss::path"
 
 [[textlint]]
 name = "repository-layout-name-owner"
-paths = ["crates/*/src/**/*.rs", "tools/*/src/**/*.rs"]
+paths = ["crates/*/src/**/*.rs", "crates/hodd-repo/scrypt/src/**/*.rs", "tools/*/src/**/*.rs"]
 exclude = ["crates/hodd-repo/src/backend.rs"]
 # Exact component literals in wire-format fixtures, tests, and unrelated labels.
 except = [
@@ -190,7 +190,12 @@ message = "use the tag constants or helpers in crate::protocol::tags"
 # in the state directory. A tripwire on quoted or separator-bounded names.
 [[textlint]]
 name = "script-state-layout"
-paths = ["scripts/**/*.ps1", "ps/**/*.ps1", "hooks/**/*.ps1", "crates/**/*.ps1"]
+paths = [
+    "scripts/**/*.ps1", "scripts/**/*.psm1",
+    "ps/**/*.ps1", "ps/**/*.psm1",
+    "hooks/**/*.ps1",
+    "crates/**/*.ps1",
+]
 pattern = '''(?i)['"\\/](?:status\.json|runs|cache|runs\.jsonl|\.hodd-run\.lock|run\.lock)['"\\/]'''
 require_live_paths = true
 message = "read state paths from hodd check-config --json, not by spelling them"
@@ -200,7 +205,12 @@ message = "read state paths from hodd check-config --json, not by spelling them"
 # when that text's spelling moves.
 [[textlint]]
 name = "script-config-text-patch"
-paths = ["scripts/**/*.ps1", "ps/**/*.ps1", "hooks/**/*.ps1", "crates/**/*.ps1"]
+paths = [
+    "scripts/**/*.ps1", "scripts/**/*.psm1",
+    "ps/**/*.ps1", "ps/**/*.psm1",
+    "hooks/**/*.ps1",
+    "crates/**/*.ps1",
+]
 pattern = '''(?i)-Raw\s*\)\s*\.\s*Replace\s*\('''
 multiline = true
 require_live_paths = true
@@ -210,7 +220,7 @@ message = "render the config from its inputs instead of editing another config's
 # tests spell the names independently, as wire assertions.
 [[textlint]]
 name = "test-seam-owner"
-paths = ["crates/*/src/**/*.rs", "tools/*/src/**/*.rs"]
+paths = ["crates/*/src/**/*.rs", "crates/hodd-repo/scrypt/src/**/*.rs", "tools/*/src/**/*.rs"]
 exclude = ["crates/hodd/src/worker/seams.rs"]
 pattern = 'HODD_(?:FAKE|BENCH)_'
 region = "string"
