@@ -1091,7 +1091,7 @@ mod tests {
         for (i, len) in [40, 70, 5, 3].into_iter().enumerate() {
             let node = repo
                 .node_from_snapshot_and_path(&snap, &format!("src/f{i}"))
-                .unwrap();
+                .unwrap()?;
             assert_eq!(node.meta.size, len, "f{i}");
         }
         assert_eq!(snap.summary.unwrap().total_bytes_processed, 118);
@@ -1461,7 +1461,7 @@ mod tests {
         assert_eq!(saved.summary.unwrap().unrepaired_trees, 0);
 
         let damaged = repo
-            .node_from_snapshot_and_path(&parent, "src/b")?
+            .node_from_snapshot_and_path(&parent, "src/b")??
             .subtree
             .unwrap();
         let copies = crate::index::ReadIndex::get_ids(
@@ -1519,7 +1519,7 @@ mod tests {
             assert_eq!(summary.unrepaired_trees, unrepaired);
             assert_eq!(summary.parent_tree_read_failures, 1);
             assert_eq!(summary.error_count, 0);
-            let node = repo.node_from_snapshot_and_path(&saved, "src/a")?;
+            let node = repo.node_from_snapshot_and_path(&saved, "src/a")??;
             assert_eq!(node.subtree, Some(damaged));
             assert_eq!(repo.get_tree(&damaged).is_err(), unrepaired > 0);
         }

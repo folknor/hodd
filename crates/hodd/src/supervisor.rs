@@ -2088,9 +2088,9 @@ impl Run<'_> {
             if !a.in_snapshot {
                 partial = true;
                 self.diagnostics.error(format!(
-                    "artifact {} missing from the snapshot: {}",
+                    "artifact {} {}",
                     a.path,
-                    a.problem.as_deref().unwrap_or("?")
+                    a.problem.as_deref().unwrap_or("could not be verified")
                 ));
             }
         }

@@ -28,7 +28,7 @@ use crate::{
     error::{ErrorCode, ErrorKind, RusticResult},
     index::{GlobalIndex, ReadGlobalIndex},
     repofile::{
-        ConfigFile, RepoConfig, SnapshotFile, StoredTree,
+        AbsentPath, ConfigFile, RepoConfig, SnapshotFile, StoredTree,
         configfile::ConfigId,
         keyfile::{check_config_framing, find_key},
         snapshotfile::{SnapshotId, SnapshotListing},
@@ -499,14 +499,14 @@ impl Repository<IndexedIdsStatus> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the path is absent, if a tree cannot be read or decoded, or
-    /// if the path meets an entry that cannot be used. Damage is
-    /// [`ErrorKind::RepositoryDamage`], an absent path [`ErrorKind::InvalidInput`].
+    /// The inner error means that the trees were read and nothing is stored at the path. The
+    /// outer one leaves that open: a tree could not be read or decoded, or the path meets an
+    /// entry that cannot be used.
     pub fn node_from_snapshot_and_path(
         &self,
         snap: &SnapshotFile,
         path: &str,
-    ) -> RusticResult<Node> {
+    ) -> RusticResult<Result<Node, AbsentPath>> {
         StoredTree::node_from_path(self.dbe(), self.index(), snap.tree, Path::new(path))
     }
 }

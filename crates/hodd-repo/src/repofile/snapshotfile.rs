@@ -451,8 +451,8 @@ pub struct SnapshotFile {
     /// The snapshot this one was rewritten from. An archive never writes it; restic's
     /// `rewrite`, `repair snapshots`, `tag` and `copy` always leave it set. Those
     /// commands also drop the summary fields restic does not know (`error_count`,
-    /// `unrepaired_trees`, `expected_files_missing`), and some of them drop content, so a zero count in a
-    /// snapshot with this field says nothing.
+    /// `unrepaired_trees` and the counts of expected files), and some of them drop content,
+    /// so a zero count in a snapshot with this field says nothing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub original: Option<SnapshotId>,
 

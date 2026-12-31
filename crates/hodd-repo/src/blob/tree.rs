@@ -89,6 +89,12 @@ pub(crate) enum Lookup<'a> {
     Absent,
 }
 
+/// Every tree a path leads through was read, and nothing is stored at the path. Says which
+/// name is not there, or which one is not a directory.
+#[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
+#[error("{0}")]
+pub struct AbsentPath(String);
+
 impl StoredTree {
     /// Sorts `nodes` for lookup and rejects every one that shares its name with
     /// another entry. Names are compared as native names: on Windows a character
@@ -321,7 +327,7 @@ impl StoredTree {
         (data.and_then(|data| Self::from_json(&data)), live)
     }
 
-    /// Creates a new node from a path.
+    /// Finds the node at a path. The inner error is proof that there is none.
     ///
     /// Live, not leftover restore code: `Repository::node_from_snapshot_and_path`
     /// calls it, and hodd's artifact check reaches it through that.
@@ -330,20 +336,19 @@ impl StoredTree {
     ///
     /// * `be` - The backend to read from.
     /// * `id` - The ID of the tree to deserialize.
-    /// * `path` - The path to create the node from.
+    /// * `path` - The path of the node.
     ///
     /// # Errors
     ///
-    /// * If the path is not a directory.
-    /// * If the path is not found.
+    /// * If a tree on the path cannot be read or decoded.
     /// * If the path leads through or to an entry that cannot be used.
-    /// * If the path is not UTF-8 conform.
+    /// * If the path has a `.` or `..` component.
     pub(crate) fn node_from_path(
         be: &impl DecryptReadBackend,
         index: &impl ReadGlobalIndex,
         id: TreeId,
         path: &Path,
-    ) -> RusticResult<Node> {
+    ) -> RusticResult<Result<Node, AbsentPath>> {
         let mut node = Node::new_node(OsStr::new(""), NodeType::Dir, Metadata::default());
         node.subtree = Some(id);
 
@@ -358,11 +363,10 @@ impl StoredTree {
             })? {
                 let parent = || node.name().to_string_lossy().into_owned();
                 if !node.is_dir() {
-                    return Err(RusticError::new(
-                        ErrorKind::InvalidInput,
-                        "Node `{node}` is not a directory.",
-                    )
-                    .attach_context("node", parent()));
+                    return Ok(Err(AbsentPath(format!(
+                        "`{}` is not a directory",
+                        parent()
+                    ))));
                 }
                 let id = node.subtree.ok_or_else(|| {
                     RusticError::new(
@@ -383,17 +387,16 @@ impl StoredTree {
                         .attach_context("reason", entry.reason()));
                     }
                     Lookup::Absent => {
-                        return Err(RusticError::new(
-                            ErrorKind::InvalidInput,
-                            "Node `{node}` not found in tree.",
-                        )
-                        .attach_context("node", p.to_string_lossy()));
+                        return Ok(Err(AbsentPath(format!(
+                            "`{}` not found",
+                            p.to_string_lossy()
+                        ))));
                     }
                 };
             }
         }
 
-        Ok(node)
+        Ok(Ok(node))
     }
 }
 
@@ -581,14 +584,20 @@ mod tests {
         let repo = repo.to_indexed_ids()?;
         let find =
             |path: &str| StoredTree::node_from_path(repo.dbe(), repo.index(), id, Path::new(path));
-        assert!(find("file")?.is_file());
+        assert!(find("file")??.is_file());
         for (path, kind) in [
             ("odd", ErrorKind::RepositoryDamage),
             ("bare/x", ErrorKind::RepositoryDamage),
-            ("file/x", ErrorKind::InvalidInput),
-            ("none", ErrorKind::InvalidInput),
+            ("../file", ErrorKind::InvalidInput),
         ] {
             assert_eq!(find(path).unwrap_err().kind(), kind, "{path}");
+        }
+        for (path, absent) in [
+            ("file/x", "`file` is not a directory"),
+            ("none", "`none` not found"),
+            ("none/x", "`none` not found"),
+        ] {
+            assert_eq!(find(path)?.unwrap_err().to_string(), absent, "{path}");
         }
 
         // As a backup's parent the same tree is a baseline, and the entry is counted.

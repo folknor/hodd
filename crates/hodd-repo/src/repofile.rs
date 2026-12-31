@@ -210,7 +210,7 @@ pub use {
             FileType,
             node::{ExtendedAttribute, Metadata, Node, NodeType},
         },
-        blob::tree::{RejectedNode, StoredTree, Tree},
+        blob::tree::{AbsentPath, RejectedNode, StoredTree, Tree},
     },
     configfile::RepoConfig,
     snapshotfile::{SnapshotFile, SnapshotId, SnapshotSummary, StringList},

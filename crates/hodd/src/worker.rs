@@ -777,6 +777,16 @@ fn render_warning(what: &str, group: &NoteGroup) -> String {
 /// Looks the manifest files up in the committed tree. The archive saved its index files
 /// before the snapshot, so reloading the whole index on the same open repository (same
 /// key, backend, cache and warning sink) sees the new trees; no second open is needed.
+///
+/// Each `problem` is a whole finding about the file. "Missing" is said only when the trees
+/// were read and hold nothing at its path. When they cannot be read, the file can still be in
+/// the snapshot, so it is only unverified. Hooks delete stages on a complete backup, so
+/// every problem makes the backup partial.
+///
+/// This confirms what the manifest promises, a regular file at that path with that size. That
+/// it is this run's file is the hook's promise. The file cannot show it: a dump that another
+/// job made and handed over is older than the hook too, a copy can keep an old time or get a
+/// new one, and a hook that lists yesterday's dump would also give the right hash for it.
 fn check_artifacts(
     artifacts: &[Artifact],
     repo: Repository<IndexedIdsStatus>,
@@ -797,7 +807,7 @@ fn check_artifacts(
         Ok(r) => r,
         Err(e) => {
             return fail(format!(
-                "could not reload the repository index: {}",
+                "could not be verified: could not reload the repository index: {}",
                 e.display_log()
             ));
         }
@@ -806,19 +816,16 @@ fn check_artifacts(
         .iter()
         .map(|a| {
             let problem = match repo.node_from_snapshot_and_path(snap, &a.path) {
-                Err(e) if e.kind() == hodd_repo::ErrorKind::InvalidInput => {
-                    Some(format!("not in snapshot: {}", e.display_log()))
+                Err(e) => Some(format!("could not be verified: {}", e.display_log())),
+                Ok(Err(absent)) => Some(format!("missing from the snapshot: {absent}")),
+                Ok(Ok(n)) if !n.is_file() => {
+                    Some("is not a regular file in the snapshot".to_string())
                 }
-                Err(e) => Some(format!(
-                    "could not be looked up in the snapshot: {}",
-                    e.display_log()
-                )),
-                Ok(n) if !n.is_file() => Some("not a regular file".to_string()),
-                Ok(n) if n.meta.size != a.size => Some(format!(
-                    "size {} in snapshot, {} in manifest",
+                Ok(Ok(n)) if n.meta.size != a.size => Some(format!(
+                    "has size {} in the snapshot, {} in the manifest",
                     n.meta.size, a.size
                 )),
-                Ok(_) => None,
+                Ok(Ok(_)) => None,
             };
             ArtifactCheck {
                 path: a.path.clone(),
@@ -994,6 +1001,84 @@ mod tests {
                 )))
                 .count(),
             5
+        );
+        Ok(())
+    }
+
+    /// Only a file the trees do not have is missing. One whose trees or index cannot be read is
+    /// not verified.
+    #[test]
+    fn an_artifact_that_cannot_be_looked_up_is_not_called_missing() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let location = dir.path().join("repo");
+        let backend = Arc::new(LocalBackend::new(
+            location.to_str().context("non-UTF-8 repository path")?,
+        ));
+        let options = RepositoryOptions::default();
+        let snap = Repository::new(&options, Arc::<LocalBackend>::clone(&backend))
+            .init("test", &KeyOptions::default(), &ConfigOptions::default())?
+            .to_indexed_ids()?
+            .archive(
+                &BackupOptions::default(),
+                None,
+                &ChangedFiles,
+                SnapshotOptions::default().to_snapshot()?,
+                &EntryDiagnostics::default(),
+            )?;
+        let open = || {
+            Repository::new(&options, Arc::<LocalBackend>::clone(&backend))
+                .open(&hodd_repo::Credentials::password("test"))?
+                .to_indexed_ids()
+        };
+        let artifacts = [
+            ("/src/f0", 3),
+            ("/src/f0", 4),
+            ("/src", 0),
+            ("/src/none", 3),
+            ("/src/f0/x", 3),
+        ]
+        .map(|(path, size)| Artifact {
+            path: path.into(),
+            size,
+        });
+        let problems = |repo| -> Vec<String> {
+            check_artifacts(&artifacts, repo, &snap)
+                .into_iter()
+                .map(|check| {
+                    assert_eq!(check.in_snapshot, check.problem.is_none());
+                    check.problem.unwrap_or_default()
+                })
+                .collect()
+        };
+        assert_eq!(
+            problems(open()?),
+            [
+                "",
+                "has size 3 in the snapshot, 4 in the manifest",
+                "is not a regular file in the snapshot",
+                "missing from the snapshot: `none` not found",
+                "missing from the snapshot: `f0` is not a directory",
+            ]
+        );
+
+        let unverified = |repo, why: &str| {
+            for problem in problems(repo) {
+                assert!(problem.starts_with(why), "{problem}");
+                assert!(!problem.contains("missing from"), "{problem}");
+            }
+        };
+        let repo = open()?;
+        std::fs::remove_dir_all(location.join(hodd_repo::FileType::Pack.dirname()))?;
+        unverified(repo, "could not be verified: ");
+        let repo = open()?;
+        for file in std::fs::read_dir(location.join(hodd_repo::FileType::Index.dirname()))? {
+            let path = file?.path();
+            std::fs::remove_file(&path)?;
+            std::fs::write(&path, b"damaged")?;
+        }
+        unverified(
+            repo,
+            "could not be verified: could not reload the repository index: ",
         );
         Ok(())
     }

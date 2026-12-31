@@ -269,7 +269,8 @@ pub fn runs_on_interrupt(when: HookWhen) -> OnInterrupt {
 /// path is replaced by its archive key ([`hodd_source::artifact_key`]): the filesystem,
 /// not a guessed case rule, decides which root holds it and how it is spelled, so the
 /// worker's exact lookup in the committed snapshot uses the spelling the walker records.
-/// The worker checks file type and size against the committed snapshot.
+/// The worker checks file type and size against the committed snapshot. That the files are
+/// this run's is the hook's promise, which nothing here or there can check.
 fn read_manifest(path: &Path, run_id: &str, roots: &Roots) -> Result<Vec<Artifact>> {
     let mut text = Vec::new();
     std::fs::File::open(path)

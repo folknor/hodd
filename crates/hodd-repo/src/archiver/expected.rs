@@ -13,6 +13,9 @@ use crate::{backend::node::Node, blob::tree::comp_to_osstr};
 /// is written nothing can be added, and reading the trees back first would put store reads
 /// with all their retries between a finished backup and its snapshot. A tree's id is the hash
 /// of its content, so whoever reads the snapshot's trees later finds the same answer.
+///
+/// Path and size are all the caller knows of a file, and all that is compared. Whether it is
+/// the right file is for whoever made it to say: a file left from yesterday looks the same.
 #[derive(Debug, Default)]
 pub(crate) struct ExpectedFiles {
     /// The files not seen yet, by name, each with the names of its directories. Two files can

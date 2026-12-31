@@ -193,6 +193,13 @@ snapshot, or there is no complete one, hodd keeps it too, for the group and for 
 period. Older ones of this kind can be forgotten, even if the newest one turns out to be
 bad.
 
+After a backup, the host also looks the manifest's files up in the repository. If only that
+fails, for example because the server stopped answering, the host reports the backup as
+`partial`, but the NAS counts it as complete. Retention trusts the counts that the
+backup wrote into the snapshot. If the look-up failed because the repository is damaged, the
+check before retention stops maintenance. The counts say that files with the right path and
+size are in the snapshot, not that a hook delivered the right ones.
+
 If restic's plan does not name the same snapshots that hodd finds, or gives no snapshot of
 a group the reason hodd expects for a period, the step fails before anything is forgotten.
 

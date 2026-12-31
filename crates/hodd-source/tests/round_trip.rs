@@ -169,7 +169,7 @@ impl Fixture {
                 continue;
             }
             let path = entry.path.to_str().context("non-Unicode path")?;
-            let stored = repo.node_from_snapshot_and_path(&snapshot, path)?;
+            let stored = repo.node_from_snapshot_and_path(&snapshot, path)??;
             // The archive adds only what the content and the children are.
             let mut walked = entry.node;
             walked.content.clone_from(&stored.content);

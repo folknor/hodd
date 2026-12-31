@@ -340,6 +340,9 @@ pub struct Artifact {
 #[serde(deny_unknown_fields)]
 pub struct ArtifactCheck {
     pub path: String,
+    /// Whether the worker found the file in the snapshot as the manifest describes it. `false`
+    /// does not prove that it is not there: `problem` says what was found, or that the
+    /// look-up failed.
     pub in_snapshot: bool,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub problem: Option<String>,
