@@ -28,8 +28,8 @@ pub(super) enum Command {
 // IsWow64Process2 reports IMAGE_FILE_MACHINE_UNKNOWN for pProcessMachine when the
 // process is not under WOW64, and pNativeMachine identifies the host architecture.
 // x64 emulation on ARM64 has no WOW64 layer, so it reports UNKNOWN and ARM64; matching
-// the host to this binary's target rejects that case. These Windows API results are
-// lint-checked from Linux only and have not been exercised on a Windows host here.
+// the host to this binary's target rejects that case. VSS snapshot creation has exercised
+// the native x64 path on Windows Server 2022. ARM64 remains untested.
 fn native_only() -> Result<(), Error> {
     let (mut process, mut native) = (0u16, 0u16);
     // SAFETY: pseudo-handle of this process; valid out pointers.
@@ -123,8 +123,8 @@ mod tests {
     use super::*;
     use windows_sys::Win32::System::SystemInformation::IMAGE_FILE_MACHINE_I386;
 
-    // These cover the decision only. IsWow64Process2's actual Windows results remain
-    // unverified here because this code is lint-checked from Linux, not run on Windows.
+    // These tests supply machine codes directly. The elevated VSS tests exercise
+    // IsWow64Process2 on native x64.
     #[test]
     fn accepts_native_x64_on_amd64() {
         assert!(is_native_requester(
