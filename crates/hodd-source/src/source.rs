@@ -447,8 +447,9 @@ fn node(original: &Path, st: &Stat, node_type: NodeType, notes: &Notes) -> Node 
     }
     let name = stored_name(original).unwrap_or(original.as_os_str().into());
     let mtime = timestamp(st.mtime, original, "mtime", notes);
-    // Only the types restic records a count for, so that both write the same tree for the same
-    // directory. For a directory the count adds nothing: it follows from the subdirectories.
+    // On Unix, match restic's choice of node types so link counts agree in both trees.
+    // On Windows, hodd records file link counts even though restic 0.20.0 omits them.
+    // A directory's count follows from its subdirectories.
     let links = match node_type {
         NodeType::File
         | NodeType::Symlink { .. }
