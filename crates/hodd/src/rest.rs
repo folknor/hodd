@@ -2521,7 +2521,14 @@ mod tests {
     /// Runs `read` against a server sending `reply`; returns the result and the number of
     /// requests made.
     fn read_file_with<T>(reply: &str, read: impl FnOnce(&RestBackend) -> T) -> (T, usize) {
-        let (url, rx) = serve(reply.to_string());
+        read_served(serve(reply.to_string()), read)
+    }
+
+    /// [`read_file_with`] against a server that is already there.
+    fn read_served<T>(
+        (url, rx): (String, mpsc::Receiver<Vec<String>>),
+        read: impl FnOnce(&RestBackend) -> T,
+    ) -> (T, usize) {
         let opts = RestOptions {
             retry: 2,
             timeout: Duration::from_secs(5),
@@ -2636,10 +2643,19 @@ mod tests {
             "{message}"
         );
 
-        // A body that breaks off short of its Content-Length is retried.
-        let (read, reqs) =
-            read_file("HTTP/1.1 200 OK\r\ncontent-length: 8\r\nconnection: close\r\n\r\nabcd");
-        assert!(read.is_err());
+        // A body that breaks off short of its Content-Length is retried, and nothing of it is
+        // left in the result. The streaming test has the retries running out.
+        let mut bodies = ["uvwxyz", "rst", "abcdefgh"].into_iter();
+        let served = serve_with(move |_| {
+            let body = bodies.next()?;
+            Some(format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: 8\r\nconnection: close\r\n\r\n{body}"
+            ))
+        });
+        let (read, reqs) = read_served(served, |be| {
+            be.read_full_at_most(FileType::Pack, &Id::default(), u32::MAX)
+        });
+        assert_eq!(read?, Bytes::from_static(b"abcdefgh"));
         assert_eq!(reqs, 3);
         Ok(())
     }

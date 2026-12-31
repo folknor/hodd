@@ -1206,8 +1206,13 @@ fn closing_console_journals_the_outcome_after_the_status() -> Result<()> {
                 wait_for_interrupt_test("the signal's delivery", || {
                     Ok((!signal_is_pending(pid, signal)?).then_some(()))
                 })?;
-                // Its handler has begun; let it end.
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                if signal == libc::SIGTERM {
+                    // A SIGINT before the close is recorded would count as an interrupt.
+                    wait_for_interrupt_test("the recorded close", || {
+                        let log = fs::read_to_string(&log)?;
+                        Ok(log.contains(CLOSE_SEEN).then_some(()))
+                    })?;
+                }
             }
             wait_for_interrupt_test("supervisor exit", || Ok(child.try_wait()?))
         })();
@@ -1786,6 +1791,36 @@ fn shipped_binary_ignores_test_seams() -> Result<()> {
     Ok(())
 }
 
+/// What the supervisor logs once it has seen an interrupt during an always-after hook and has
+/// not stopped the hook for it.
+#[cfg(unix)]
+const INTERRUPT_SEEN: &str = "interrupted: the cleanup hook runs on";
+/// The same for a console close.
+#[cfg(all(target_os = "linux", feature = "test-seams"))]
+const CLOSE_SEEN: &str = "the console is closing: the cleanup hook is stopped when";
+
+/// Interrupts the run whose stderr goes to `log`, and waits until it has seen that during an
+/// always-after hook. The hook must be held until this returns, and released on an error too.
+#[cfg(unix)]
+fn interrupt_cleanup_hook(child: &std::process::Child, log: &Path) -> Result<()> {
+    let k = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()?;
+    anyhow::ensure!(k.success(), "kill: {k}");
+    let started = std::time::Instant::now();
+    loop {
+        let text = fs::read_to_string(log)?;
+        if text.contains(INTERRUPT_SEEN) {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the supervisor did not see the interrupt, or stopped the hook: {text}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// Waits until `path` exists.
 fn wait_for_file(path: &std::path::Path, what: &str) {
     let t = std::time::Instant::now();
@@ -2183,27 +2218,19 @@ fn interrupt_does_not_stop_a_running_cleanup_hook() -> Result<()> {
             done.display(),
         ),
     )?;
-    let child = hodd_command()
+    let log = e.path("run.stderr");
+    let mut child = hodd_command()
         .args(["backup", "--config"])
         .arg(e.config())
-        .stderr(std::process::Stdio::piped())
+        .stderr(fs::File::create(&log)?)
         .spawn()?;
     wait_for_file(&started, "the cleanup hook's start marker");
     let recorded = e.journal()?.pop().context("empty journal")?;
-    let k = Command::new("kill")
-        .args(["-INT", &child.id().to_string()])
-        .status()?;
-    assert!(k.success());
-    // Give the supervisor time to observe the signal before the hook may finish.
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    let seen = interrupt_cleanup_hook(&child, &log);
     fs::write(&release, b"")?;
-    let out = child.wait_with_output()?;
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let status = child.wait()?;
+    seen?;
+    assert_eq!(status.code(), Some(0), "{}", fs::read_to_string(&log)?);
     assert_eq!(fs::read_to_string(&done)?, "ok");
     let s = e.status()?;
     assert_eq!(s["hooks"][0]["ok"], true);
@@ -2317,21 +2344,20 @@ fn a_cleanup_hook_that_cannot_start_ends_at_its_timeout() -> Result<()> {
         "off",
         &(hook("stuck", "1s", &stuck) + &hook("late", "9m", &late)),
     )?;
+    let log = e.path("run.stderr");
     let child = hodd_command()
         .args(["backup", "--config"])
         .arg(e.config())
-        .stderr(std::process::Stdio::piped())
+        .stderr(fs::File::create(&log)?)
         .spawn()?;
     held_late.wait_for_a_start();
-    let k = Command::new("kill")
-        .args(["-INT", &child.id().to_string()])
-        .status()?;
-    assert!(k.success());
-    // Give the supervisor time to act on the signal, if it wrongly does.
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    let seen = interrupt_cleanup_hook(&child, &log);
     drop(held_late);
-    let (code, log) = finish_without_waiting_for(child, "the start of a cleanup hook")?;
+    let ended = finish_without_waiting_for(child, "the start of a cleanup hook");
     drop(held_stuck);
+    let log = fs::read_to_string(&log)?;
+    seen?;
+    let (code, _) = ended.with_context(|| log.clone())?;
     assert_eq!(code, Some(0), "{log}");
     let s = e.status()?;
     assert_eq!(s["commit"], "committed");
@@ -2428,10 +2454,62 @@ fn worker_can_finish_without_pidfd() -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-#[cfg(feature = "test-seams")]
+// The deadline tests below wait out real deadlines, on purpose. That wait is what they test:
+// the bound handed from the run to the poll and what ends it. A clock that a test can move would
+// be a second source of time in production code, and would skip part of that path. The arithmetic
+// of a deadline has unit tests with given instants (`deadline.rs`). Each stop is a test of its
+// own, so the waits run side by side and do not add up to the runner's limit for one test.
+
+/// The soft deadline of a run with [`set_short_deadline`].
+#[cfg(all(not(windows), feature = "test-seams"))]
+const SHORT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(all(not(windows), feature = "test-seams"))]
+fn set_short_deadline(e: &Env) -> Result<()> {
+    let config = fs::read_to_string(e.config())?
+        .replace("max-runtime = \"10m\"", "max-runtime = \"6s\"")
+        .replace("cleanup-budget = \"1m\"", "cleanup-budget = \"1s\"");
+    Ok(fs::write(e.config(), config)?)
+}
+
+#[cfg(all(target_os = "linux", feature = "test-seams"))]
 #[test]
-fn stalled_worker_stdin_is_supervised() -> Result<()> {
+fn deadline_ends_a_stalled_worker_stdin() -> Result<()> {
+    stalled_worker_stdin_is_supervised(false)
+}
+
+#[cfg(all(target_os = "linux", feature = "test-seams"))]
+#[test]
+fn interrupt_ends_a_stalled_worker_stdin() -> Result<()> {
+    stalled_worker_stdin_is_supervised(true)
+}
+
+/// Whether the pipe that is the stdin of process `pid` takes no more, so that whoever writes to
+/// it is blocked.
+#[cfg(all(target_os = "linux", feature = "test-seams"))]
+fn stdin_pipe_is_full(pid: libc::pid_t) -> Result<bool> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let pipe = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(format!("/proc/{pid}/fd/0"))?;
+    let mut fd = libc::pollfd {
+        fd: pipe.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: one live descriptor and writable storage for its result.
+    let ready = unsafe { libc::poll(&raw mut fd, 1, 0) };
+    anyhow::ensure!(ready >= 0, "poll: {}", std::io::Error::last_os_error());
+    Ok(ready == 0)
+}
+
+/// The worker never reads its job, which is larger than the pipe: the blocked write holds back
+/// neither the deadline nor an interrupt.
+#[cfg(all(target_os = "linux", feature = "test-seams"))]
+fn stalled_worker_stdin_is_supervised(interrupt: bool) -> Result<()> {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
@@ -2449,59 +2527,55 @@ fn stalled_worker_stdin_is_supervised() -> Result<()> {
         .replace(r#"cleanup-budget = "1m""#, r#"cleanup-budget = "1s""#);
     fs::write(e.config(), cfg)?;
 
-    for interrupt in [false, true] {
-        let marker = e.path("before-read");
-        let log = e.path("vss.log");
-        if interrupt {
-            fs::remove_file(&marker)?;
-            fs::remove_file(&log)?;
-        }
-        let mut cmd = driver_command();
-        cmd.args(["backup", "--config"])
-            .arg(e.config())
-            .env("HODD_FAKE_VSS", "ok")
-            .env("HODD_FAKE_VSS_LOG", &log)
-            .env("HODD_FAKE_WORKER_HANG", "before-read")
-            .env("HODD_FAKE_WORKER_MARKER", &marker)
-            .stderr(Stdio::piped());
-        deny_pidfd_open(&mut cmd);
-        let mut child = cmd.spawn()?;
-        let start = Instant::now();
-        let mut signaled = false;
-        while child.try_wait()?.is_none() {
-            if interrupt && !signaled && marker.exists() {
-                // Give the parent time to attempt the oversized write.
-                std::thread::sleep(Duration::from_millis(100));
-                signaled = Command::new("kill")
-                    .args(["-INT", &child.id().to_string()])
-                    .status()?
-                    .success();
+    let marker = e.path("before-read");
+    let mut cmd = driver_command();
+    cmd.args(["backup", "--config"])
+        .arg(e.config())
+        .env("HODD_FAKE_VSS", "ok")
+        .env("HODD_FAKE_VSS_LOG", e.path("vss.log"))
+        .env("HODD_FAKE_WORKER_HANG", "before-read")
+        .env("HODD_FAKE_WORKER_MARKER", &marker)
+        .stderr(Stdio::piped());
+    deny_pidfd_open(&mut cmd);
+    let start = Instant::now();
+    let mut child = cmd.spawn()?;
+    let mut blocked = false;
+    while child.try_wait()?.is_none() {
+        // The marker can be there before the PID is in it, and the worker can go at any time.
+        if !blocked
+            && let Ok(pid) = fs::read_to_string(&marker)
+            && let Ok(worker) = pid.parse()
+        {
+            blocked = stdin_pipe_is_full(worker).unwrap_or(false);
+            if blocked && interrupt {
+                send_signal(libc::pid_t::try_from(child.id())?, libc::SIGINT)?;
             }
-            if start.elapsed() >= Duration::from_secs(15) {
-                child.kill()?;
-                child.wait()?;
-                anyhow::bail!("supervisor stalled handing off the worker job");
-            }
-            std::thread::sleep(Duration::from_millis(20));
         }
-        let out = child.wait_with_output()?;
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            marker.exists(),
-            "worker never reached stdin handoff: {stderr}"
-        );
-        assert_eq!(signaled, interrupt);
-        assert_eq!(
-            out.status.code(),
-            Some(if interrupt { 130 } else { 20 }),
-            "{stderr}"
-        );
-        let status = e.status()?;
-        assert_eq!(status["commit"], "not", "{status}");
-        assert_eq!(status["cleanup"], "ok", "{status}");
-        assert_eq!(status["vss_release"], "aborted", "{status}");
-        assert_eq!(e.vss_log(), vec!["create", "abort"]);
+        if start.elapsed() >= Duration::from_secs(15) {
+            child.kill()?;
+            child.wait()?;
+            anyhow::bail!("supervisor stalled handing off the worker job (blocked: {blocked})");
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
+    let elapsed = start.elapsed();
+    let out = child.wait_with_output()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(blocked, "the job never filled the worker's stdin: {stderr}");
+    assert_eq!(
+        out.status.code(),
+        Some(if interrupt { 130 } else { 20 }),
+        "{stderr}"
+    );
+    assert!(
+        interrupt || elapsed >= Duration::from_secs(7),
+        "stopped after {elapsed:?}, before the soft deadline: {stderr}"
+    );
+    let status = e.status()?;
+    assert_eq!(status["commit"], "not", "{status}");
+    assert_eq!(status["cleanup"], "ok", "{status}");
+    assert_eq!(status["vss_release"], "aborted", "{status}");
+    assert_eq!(e.vss_log(), vec!["create", "abort"]);
     Ok(())
 }
 
@@ -2575,114 +2649,129 @@ fn stalled_stderr_does_not_stall_the_run() -> Result<()> {
 /// A worker stopped on the soft deadline is reaped, the set released
 /// (abort), exit 20; `commit` is `not` only when the whole output shows it never started.
 #[cfg(all(not(windows), feature = "test-seams"))]
-#[test]
-fn worker_deadline_stop() -> Result<()> {
+fn worker_deadline_stop(point: &str, commit: &str) -> Result<()> {
     let e = Env::initialized()?;
     e.write_config("required", "")?;
-    let cfg = fs::read_to_string(e.config())?
-        .replace("max-runtime = \"10m\"", "max-runtime = \"6s\"")
-        .replace("cleanup-budget = \"1m\"", "cleanup-budget = \"1s\"");
-    fs::write(e.config(), cfg)?;
+    set_short_deadline(&e)?;
     let log = e.path("vss.log");
-    for (point, commit) in [("before-started", "not"), ("after-started", "unknown")] {
-        _ = fs::remove_file(&log);
-        let marker = e.path(point);
-        let (code, err) = e.hodd_env(
-            &["backup"],
-            &[
-                ("HODD_FAKE_VSS", Path::new("ok")),
-                ("HODD_FAKE_VSS_LOG", &log),
-                ("HODD_FAKE_WORKER_HANG", Path::new(point)),
-                ("HODD_FAKE_WORKER_MARKER", &marker),
-            ],
-        )?;
-        assert_eq!(code, 20, "{point}: {err}");
-        assert!(
-            marker.exists(),
-            "{point}: the worker never reached it: {err}"
-        );
-        let s = e.status()?;
-        assert_eq!(s["commit"], commit, "{point}: {s}");
-        assert_eq!(s["vss_release"], "aborted", "{point}: {s}");
-        assert_eq!(s["cleanup"], "ok", "{point}: {s}");
-        assert_eq!(
-            s["warnings"].to_string().contains("last warning counts"),
-            point == "after-started",
-            "{point}: {s}"
-        );
-        assert_eq!(e.vss_log(), vec!["create", "abort"], "{point}");
-        assert_eq!(
-            e.journal()?.last().context("empty list")?["state"],
-            commit,
-            "{point}"
-        );
-    }
+    let vss = [
+        ("HODD_FAKE_VSS", Path::new("ok")),
+        ("HODD_FAKE_VSS_LOG", &log),
+    ];
+    let err = stop_at_the_deadline(&e, point, &vss)?;
+    let s = e.status()?;
+    assert_eq!(s["commit"], commit, "{s}: {err}");
+    assert_eq!(s["vss_release"], "aborted", "{s}");
+    assert_eq!(s["cleanup"], "ok", "{s}");
+    assert_eq!(
+        s["warnings"].to_string().contains("last warning counts"),
+        point == "after-started",
+        "{s}"
+    );
+    assert_eq!(e.vss_log(), vec!["create", "abort"]);
+    assert_eq!(e.journal()?.last().context("empty list")?["state"], commit);
     Ok(())
+}
+
+/// Runs a backup whose worker hangs at `point` until the soft deadline of
+/// [`set_short_deadline`] stops it, not before, and returns its output.
+#[cfg(all(not(windows), feature = "test-seams"))]
+fn stop_at_the_deadline(e: &Env, point: &str, env: &[(&str, &Path)]) -> Result<String> {
+    let marker = e.path(point);
+    let hang = [
+        ("HODD_FAKE_WORKER_HANG", Path::new(point)),
+        ("HODD_FAKE_WORKER_MARKER", &marker),
+    ];
+    let started = std::time::Instant::now();
+    let (code, err) = e.hodd_env(&["backup"], &[env, &hang].concat())?;
+    let elapsed = started.elapsed();
+    assert_eq!(code, 20, "{err}");
+    assert!(marker.exists(), "the worker never reached {point}: {err}");
+    assert!(
+        elapsed >= SHORT_DEADLINE,
+        "stopped after {elapsed:?}: {err}"
+    );
+    Ok(err)
+}
+
+#[cfg(all(not(windows), feature = "test-seams"))]
+#[test]
+fn deadline_stops_a_worker_that_has_not_started() -> Result<()> {
+    worker_deadline_stop("before-started", "not")
+}
+
+#[cfg(all(not(windows), feature = "test-seams"))]
+#[test]
+fn deadline_stops_a_worker_that_has_started() -> Result<()> {
+    worker_deadline_stop("after-started", "unknown")
 }
 
 /// A stop after the commit still ends the run with exit 20. A result that arrived counts at
 /// once; without one the next run judges the snapshot, which can then be its parent. The
 /// snapshot says itself that it holds the manifest's file.
 #[cfg(all(not(windows), feature = "test-seams"))]
-#[test]
-fn deadline_after_commit_does_not_lose_the_backup() -> Result<()> {
-    for (point, files, quality) in [
-        ("after-committed", 0, Value::Null),
-        ("after-counts", 3, Value::Null),
-        ("after-result", 3, Value::from("complete")),
-    ] {
-        let e = Env::initialized()?;
-        e.write_config("off", &manifest_hook(&e.path("data/stage/db.bak"))?)?;
-        let cfg = fs::read_to_string(e.config())?;
-        let short = cfg
-            .replace("max-runtime = \"10m\"", "max-runtime = \"6s\"")
-            .replace("cleanup-budget = \"1m\"", "cleanup-budget = \"1s\"");
-        fs::write(e.config(), short)?;
-        let marker = e.path(point);
-        let (code, err) = e.hodd_env(
-            &["backup"],
-            &[
-                ("HODD_FAKE_WORKER_HANG", Path::new(point)),
-                ("HODD_FAKE_WORKER_MARKER", &marker),
-            ],
-        )?;
-        assert_eq!(code, 20, "{point}: {err}");
-        let stopped = e.status()?;
-        assert_eq!(stopped["commit"], "committed", "{point}: {stopped}");
-        assert_eq!(stopped["quality"], quality, "{point}: {stopped}");
-        // Nothing in the status says that the zeros before the counts are no counts.
-        assert_eq!(
-            stopped["summary"]["total_files_processed"], files,
-            "{point}: {stopped}"
-        );
-        let checked = usize::from(!quality.is_null());
-        assert_eq!(
-            stopped["artifacts"].as_array().map(Vec::len),
-            Some(checked),
-            "{point}: {stopped}"
-        );
-        // The final warning counts are there without the worker's result.
-        let warnings = stopped["warnings"].to_string();
-        assert!(warnings.contains("excluded by glob: 1"), "{stopped}");
-        assert!(!warnings.contains("last warning counts"), "{stopped}");
-        assert_eq!(
-            stopped["last_success"].is_null(),
-            quality.is_null(),
-            "{point}: {stopped}"
-        );
+fn deadline_after_commit_does_not_lose_the_backup(
+    point: &str,
+    files: u64,
+    quality: Option<&str>,
+) -> Result<()> {
+    let e = Env::initialized()?;
+    e.write_config("off", &manifest_hook(&e.path("data/stage/db.bak"))?)?;
+    let cfg = fs::read_to_string(e.config())?;
+    set_short_deadline(&e)?;
+    let err = stop_at_the_deadline(&e, point, &[])?;
+    let stopped = e.status()?;
+    assert_eq!(stopped["commit"], "committed", "{stopped}: {err}");
+    assert_eq!(stopped["quality"].as_str(), quality, "{stopped}");
+    // Nothing in the status says that the zeros before the counts are no counts.
+    assert_eq!(
+        stopped["summary"]["total_files_processed"], files,
+        "{stopped}"
+    );
+    assert_eq!(
+        stopped["artifacts"].as_array().map(Vec::len),
+        Some(usize::from(quality.is_some())),
+        "{stopped}"
+    );
+    // The final warning counts are there without the worker's result.
+    let warnings = stopped["warnings"].to_string();
+    assert!(warnings.contains("excluded by glob: 1"), "{stopped}");
+    assert!(!warnings.contains("last warning counts"), "{stopped}");
+    assert_eq!(
+        stopped["last_success"].is_null(),
+        quality.is_none(),
+        "{stopped}"
+    );
 
-        fs::write(e.config(), cfg)?;
-        let next = e.backup()?;
-        assert_eq!(next["parent_id"], stopped["snapshot_id"], "{point}: {next}");
-        let judged = e
-            .journal()?
-            .into_iter()
-            .rfind(|entry| entry["run_id"] == stopped["run_id"])
-            .context("no entry of the stopped run")?;
-        assert_eq!(judged["quality"], "complete", "{point}: {judged}");
-        assert_eq!(judged["snapshot_id"], stopped["snapshot_id"], "{point}");
-    }
+    fs::write(e.config(), cfg)?;
+    let next = e.backup()?;
+    assert_eq!(next["parent_id"], stopped["snapshot_id"], "{next}");
+    let judged = e
+        .journal()?
+        .into_iter()
+        .rfind(|entry| entry["run_id"] == stopped["run_id"])
+        .context("no entry of the stopped run")?;
+    assert_eq!(judged["quality"], "complete", "{judged}");
+    assert_eq!(judged["snapshot_id"], stopped["snapshot_id"]);
     Ok(())
+}
+
+#[cfg(all(not(windows), feature = "test-seams"))]
+#[test]
+fn deadline_right_after_the_commit_does_not_lose_the_backup() -> Result<()> {
+    deadline_after_commit_does_not_lose_the_backup("after-committed", 0, None)
+}
+
+#[cfg(all(not(windows), feature = "test-seams"))]
+#[test]
+fn deadline_after_the_counts_does_not_lose_the_backup() -> Result<()> {
+    deadline_after_commit_does_not_lose_the_backup("after-counts", 3, None)
+}
+
+#[cfg(all(not(windows), feature = "test-seams"))]
+#[test]
+fn deadline_after_the_result_does_not_lose_the_backup() -> Result<()> {
+    deadline_after_commit_does_not_lose_the_backup("after-result", 3, Some("complete"))
 }
 
 /// A registered task limit below what `max-runtime` needs refuses the run at admission:
@@ -2940,20 +3029,31 @@ fn root_alias_is_rejected_at_run_time() -> Result<()> {
 #[test]
 fn worker_inherits_verbosity() -> Result<()> {
     let e = Env::initialized()?;
-    let (code, log) = e.hodd(&["-vv", "backup"])?;
-    assert_eq!(code, 0, "{log}");
-    // The worker gets the level through the job. Assert the source and level
-    // of its diagnostic without pinning the message.
-    let worker_debug = |log: &str| {
-        log.lines().any(|line| {
-            line.split_once("] ")
-                .is_some_and(|(_, message)| message.starts_with("debug: worker:"))
-        })
-    };
-    assert!(worker_debug(&log), "{log}");
-    let (code, log) = e.hodd(&["backup"])?;
-    assert_eq!(code, 0, "{log}");
-    assert!(!worker_debug(&log), "{log}");
+    // The worker gets the level through the job. Its lines carry its own PID, so the level of
+    // each says what the worker logs, whatever the message.
+    for (args, debug, trace) in [
+        (&["backup"][..], false, false),
+        (&["-v", "backup"], true, false),
+        (&["-vv", "backup"], true, true),
+    ] {
+        let child = hodd_command()
+            .args(args)
+            .arg("--config")
+            .arg(e.config())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        let supervisor = child.id().to_string();
+        let out = child.wait_with_output()?;
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{log}");
+        let worker_logs = |level: &str| {
+            log.lines()
+                .filter_map(|line| line.split_once("hodd[")?.1.split_once("] "))
+                .any(|(pid, rest)| pid != supervisor && rest.starts_with(level))
+        };
+        assert_eq!(worker_logs("debug: "), debug, "{args:?}: {log}");
+        assert_eq!(worker_logs("trace: "), trace, "{args:?}: {log}");
+    }
     Ok(())
 }
 

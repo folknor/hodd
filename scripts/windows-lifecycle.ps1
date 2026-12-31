@@ -405,8 +405,10 @@ timeout = "20s"
         }
         if (-not $close) {
             Send-ConsoleEvent 'console-interrupt'
-            # Leave the live hook gated while the supervisor handles the asynchronous event.
-            Start-Sleep -Seconds 1
+            # The hook stays gated until the supervisor has seen the event and let the hook run on.
+            $null = Wait-Ready $supervisor {
+                Select-String -LiteralPath (Join-Path $caseLogs 'stderr.txt') -SimpleMatch 'interrupted: the cleanup hook runs on'
+            }
             New-Item -ItemType File (Join-Path $ready.DirectoryName 'cleanup-release') | Out-Null
             Assert-Exit 'ok'
             if ((Get-Content -LiteralPath $done -Raw).Trim() -cne 'ok') {

@@ -51,6 +51,9 @@ mod linux {
         }
     }
 
+    /// One server per test, on purpose: the runner gives every test a process of its own, so a
+    /// server shared through this binary would still serve one test. The tests also differ in
+    /// the server's arguments, and some change the permissions or files of its data directory.
     fn start_server(data: &Path) -> Result<(Server, String)> {
         start_server_with("http", data, &["--no-auth"])
     }

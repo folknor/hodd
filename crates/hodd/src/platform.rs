@@ -266,6 +266,8 @@ impl ContainedChild {
     ) -> ChildOutcome {
         // Set once there is a process.
         let mut watch = None;
+        // Whether the log has the interrupt, and as a console close or not.
+        let mut told = None;
         let reason = loop {
             let drained = drain();
             match self.created() {
@@ -320,6 +322,22 @@ impl ContainedChild {
             }
             if let Err(error) = drained {
                 break ChildStop::WaitFailed(error);
+            }
+            // For whoever pressed Ctrl-C and sees nothing stop. Below the checks above, so the
+            // line also shows the tests that this pass saw the interrupt and stopped nothing.
+            if on_interrupt == OnInterrupt::RunOn && interrupt::requested() {
+                let closing = interrupt::close_deadline().is_some();
+                if told != Some(closing) {
+                    told = Some(closing);
+                    log::info!(
+                        "{}",
+                        if closing {
+                            "the console is closing: the cleanup hook is stopped when the close grace ends"
+                        } else {
+                            "interrupted: the cleanup hook runs on until it ends or its time is up"
+                        }
+                    );
+                }
             }
             // Only now, with the bounds just checked, may the program run.
             if let Err(error) = self.resume() {
