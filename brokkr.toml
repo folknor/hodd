@@ -222,14 +222,17 @@ name = "backup-write-warnings"
 paths = [
     "crates/hodd-repo/src/archiver.rs",
     "crates/hodd-repo/src/archiver/**/*.rs",
+    "crates/hodd-repo/src/backend.rs",
     "crates/hodd-repo/src/backend/**/*.rs",
     "crates/hodd-repo/src/backends/local.rs",
     "crates/hodd-repo/src/blob/**/*.rs",
     "crates/hodd-repo/src/diagnostics.rs",
+    "crates/hodd-repo/src/durable.rs",
     "crates/hodd-repo/src/index/indexer.rs",
     "crates/hodd-repo/src/repository.rs",
 ]
-# The default sink logs events for commands without a status sink.
+# The default sink logs events for commands without a status sink, and `durable` logs failed
+# cleanup of the files hodd writes outside an archive and of local uploads.
 except = ['^    log::warn!\("\{message\}"\);$']
 pattern = '\bwarn\s*!'
 region = "code"
@@ -240,6 +243,7 @@ message = "report backup warnings through the diagnostic or repository warning s
 [[textlint]]
 name = "backup-pipeline-debug-errors"
 paths = [
+    "crates/hodd-repo/src/archiver.rs",
     "crates/hodd-repo/src/archiver/parent.rs",
     "crates/hodd-repo/src/archiver/tree_archiver.rs",
     "crates/hodd-repo/src/blob/packer.rs",

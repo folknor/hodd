@@ -367,19 +367,20 @@ pub(crate) fn is_link(meta: &fs::Metadata) -> bool {
 struct CleanupDir<'a> {
     path: PathBuf,
     report: &'a dyn Fn(RepositoryWarning),
-    #[cfg(target_os = "linux")]
     handle: fs::File,
-    #[cfg(windows)]
-    _handle: fs::File,
 }
 
 #[cfg(target_os = "linux")]
 impl<'a> CleanupDir<'a> {
     fn root(path: &Path, report: &'a dyn Fn(RepositoryWarning)) -> io::Result<Self> {
-        let path = std::path::absolute(path)?;
-        let handle = Self::open(libc::AT_FDCWD, path.as_os_str(), 0)?;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+            .open(path)?;
         Ok(Self {
-            path,
+            path: path.to_path_buf(),
             report,
             handle,
         })
@@ -388,7 +389,7 @@ impl<'a> CleanupDir<'a> {
     fn child(&self, name: &OsStr) -> io::Result<Self> {
         use std::os::fd::AsRawFd;
 
-        let handle = Self::open(self.handle.as_raw_fd(), name, libc::RESOLVE_NO_XDEV)?;
+        let handle = Self::open(self.handle.as_raw_fd(), name)?;
         Ok(Self {
             path: self.path.join(name),
             report: self.report,
@@ -396,12 +397,12 @@ impl<'a> CleanupDir<'a> {
         })
     }
 
-    // Linux resolves the entire path without links. Below the cache base it also
-    // refuses mount crossings, including bind mounts on the same device. Plain
-    // openat with O_NOFOLLOW cannot enforce the mount boundary. Listing and
-    // unlinking use the opened directory even if its original name changes.
+    // Below the cache base neither links nor mount crossings are followed, including
+    // bind mounts on the same device. Plain openat with O_NOFOLLOW cannot enforce the
+    // mount boundary. Listing and unlinking use the opened directory even if its
+    // original name changes.
     #[allow(unsafe_code)]
-    fn open(dir: std::os::fd::RawFd, name: &OsStr, resolve: u64) -> io::Result<fs::File> {
+    fn open(dir: std::os::fd::RawFd, name: &OsStr) -> io::Result<fs::File> {
         use std::{ffi::CString, os::fd::FromRawFd};
 
         let name = CString::new(name.as_encoded_bytes())?;
@@ -409,7 +410,7 @@ impl<'a> CleanupDir<'a> {
         let mut how: libc::open_how = unsafe { std::mem::zeroed() };
         how.flags = u64::try_from(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
             .map_err(io::Error::other)?;
-        how.resolve = resolve | libc::RESOLVE_NO_SYMLINKS;
+        how.resolve = libc::RESOLVE_NO_XDEV | libc::RESOLVE_NO_SYMLINKS;
         // SAFETY: Both pointers remain valid for the syscall and the size matches how.
         let fd = unsafe {
             libc::syscall(
@@ -513,8 +514,13 @@ impl<'a> CleanupDir<'a> {
         unsafe { fs::File::from_raw_fd(fd) }.metadata()
     }
 
+    /// There is no unlink by descriptor, so `_stale` cannot be asked again here.
     #[allow(unsafe_code)]
-    fn remove_file(&self, name: &OsStr) -> io::Result<()> {
+    fn remove_file(
+        &self,
+        name: &OsStr,
+        _stale: impl Fn(&fs::Metadata) -> io::Result<bool>,
+    ) -> io::Result<bool> {
         use std::{ffi::CString, os::fd::AsRawFd};
 
         let name = CString::new(name.as_encoded_bytes())?;
@@ -523,44 +529,40 @@ impl<'a> CleanupDir<'a> {
         if unsafe { libc::unlinkat(self.handle.as_raw_fd(), name.as_ptr(), 0) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(())
+        Ok(true)
     }
 }
 
+// Children are opened, checked and deleted relative to the directory's handle, so a renamed
+// or redirected path component cannot lead the cleanup elsewhere. No path component is held
+// against other processes: denying write sharing on a directory makes their renames into it
+// fail, and the base's ancestors include the drive root.
 #[cfg(windows)]
 impl<'a> CleanupDir<'a> {
-    fn root(path: &Path, report: &'a dyn Fn(RepositoryWarning)) -> io::Result<Vec<Self>> {
-        let path = std::path::absolute(path)?;
-        #[expect(
-            clippy::needless_collect,
-            reason = "ancestor traversal must start at the drive root"
-        )]
-        let ancestors: Vec<_> = path.ancestors().collect();
-        ancestors
-            .into_iter()
-            .rev()
-            .filter(|p| p.has_root())
-            .map(|p| Self::open(p.to_path_buf(), report))
-            .collect()
+    fn root(path: &Path, report: &'a dyn Fn(RepositoryWarning)) -> io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+        // The standard library shares reading, writing and deletion.
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        Self::checked(path.to_path_buf(), report, handle)
     }
 
     fn child(&self, name: &OsStr) -> io::Result<Self> {
-        Self::open(self.path.join(name), self.report)
+        use windows_sys::Win32::Storage::FileSystem::{FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES};
+
+        let handle = self.open(name, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)?;
+        Self::checked(self.path.join(name), self.report, handle)
     }
 
-    fn open(path: PathBuf, report: &'a dyn Fn(RepositoryWarning)) -> io::Result<Self> {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-        };
-
-        // Keep the handle open without write or delete sharing to pin this path component
-        // while its descendants are opened, enumerated or used for removal.
-        let handle = fs::OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&path)?;
+    fn checked(
+        path: PathBuf,
+        report: &'a dyn Fn(RepositoryWarning),
+        handle: fs::File,
+    ) -> io::Result<Self> {
         let meta = handle.metadata()?;
         if !meta.is_dir() || is_link(&meta) {
             return Err(io::ErrorKind::NotADirectory.into());
@@ -568,10 +570,20 @@ impl<'a> CleanupDir<'a> {
         Ok(Self {
             path,
             report,
-            _handle: handle,
+            handle,
         })
     }
 
+    /// Opens an entry of this directory, a link as itself.
+    fn open(&self, name: &OsStr, access: u32) -> io::Result<fs::File> {
+        use windows_sys::Win32::Foundation::OBJ_CASE_INSENSITIVE;
+
+        crate::relative::open(&self.handle, name, access, 0, OBJ_CASE_INSENSITIVE)
+    }
+
+    /// Lists by path. The names are only candidates: if the path leads elsewhere by now, they
+    /// are still opened relative to the handle, where they are missing or name a file that is
+    /// checked like any other.
     fn names(&self) -> io::Result<Vec<OsString>> {
         Ok(fs::read_dir(&self.path)?
             .filter_map(|entry| match entry {
@@ -585,11 +597,44 @@ impl<'a> CleanupDir<'a> {
     }
 
     fn metadata(&self, name: &OsStr) -> io::Result<fs::Metadata> {
-        fs::symlink_metadata(self.path.join(name))
+        use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
+        self.open(name, FILE_READ_ATTRIBUTES)?.metadata()
     }
 
-    fn remove_file(&self, name: &OsStr) -> io::Result<()> {
-        fs::remove_file(self.path.join(name))
+    /// Asks `stale` again on the handle that deletes, since the name may have been given to
+    /// another file. Returns whether the file was removed.
+    #[allow(unsafe_code)]
+    fn remove_file(
+        &self,
+        name: &OsStr,
+        stale: impl Fn(&fs::Metadata) -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_DISPOSITION_INFO, FILE_READ_ATTRIBUTES, FileDispositionInfo,
+            SetFileInformationByHandle,
+        };
+
+        let file = self.open(name, FILE_READ_ATTRIBUTES | DELETE)?;
+        if !stale(&file.metadata()?)? {
+            return Ok(false);
+        }
+        let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        let size = u32::try_from(size_of_val(&info)).map_err(io::Error::other)?;
+        // SAFETY: the handle is live and `info` is a FILE_DISPOSITION_INFO of `size` bytes.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfo,
+                (&raw const info).cast(),
+                size,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(true)
     }
 }
 
@@ -630,28 +675,27 @@ impl CleanupDir<'_> {
         max_age: Duration,
         matches_name: impl Fn(&str) -> bool,
     ) {
+        let stale = |meta: &fs::Metadata| -> io::Result<bool> {
+            Ok(meta.is_file()
+                && !is_link(meta)
+                && now.duration_since(meta.modified()?).unwrap_or_default() >= max_age)
+        };
         for name in self.listed_names() {
             if !name.to_str().is_some_and(&matches_name) {
                 continue;
             }
             let path = self.path.join(&name);
-            let mtime = match self.metadata(&name) {
-                Ok(meta) if meta.is_file() && !is_link(&meta) => meta.modified(),
-                Ok(_) => continue,
-                Err(err) => Err(err),
-            };
-            let mtime = match mtime {
-                Ok(mtime) => mtime,
+            match self.metadata(&name).and_then(|meta| stale(&meta)) {
+                Ok(true) => {}
+                Ok(false) => continue,
                 Err(err) => {
                     self.report_error("query", &path, &err);
                     continue;
                 }
-            };
-            if now.duration_since(mtime).unwrap_or_default() < max_age {
-                continue;
             }
-            match self.remove_file(&name) {
-                Ok(()) => debug!("cache: removed stale {}", path.display()),
+            match self.remove_file(&name, stale) {
+                Ok(true) => debug!("cache: removed stale {}", path.display()),
+                Ok(false) => {}
                 Err(err) => self.report_error("remove", &path, &err),
             }
         }
@@ -660,9 +704,17 @@ impl CleanupDir<'_> {
 
 /// Best-effort eviction of stale tag temporaries at the cache base and stale
 /// file temporaries in this repository's cache shards. A writer stalled beyond
-/// the cutoff can lose its temporary. The store copy is unaffected. Linux
-/// requires openat2 and Windows requires the ancestor handles to deny write
-/// and delete sharing. Other platforms skip eviction.
+/// the cutoff can lose its temporary. The store copy is unaffected.
+///
+/// The base is opened once, following links as every other use of the cache does, so the
+/// directory a configured link leads to now is the one cleaned. Everything below is reached
+/// from that handle without following links, and a directory with a repository config is
+/// left alone, so no alias leads to the files of a local repository.
+///
+/// Linux needs `openat2` for that, since `openat` cannot refuse a bind mount. Where the
+/// kernel or a sandbox lacks it, cleanup is skipped with a warning and temporaries of
+/// killed writers stay. That is accepted: they cost space only. Other platforms than Linux
+/// and Windows skip it too.
 pub(crate) fn remove_stale_cache_temps(
     root: &Path,
     max_age: Duration,
@@ -679,8 +731,8 @@ pub(crate) fn remove_stale_cache_temps(
             });
             return;
         };
-        let pinned = match CleanupDir::root(base, report) {
-            Ok(pinned) => pinned,
+        let base = match CleanupDir::root(base, report) {
+            Ok(base) => base,
             Err(err) => {
                 report(RepositoryWarning::CacheMaintenanceFailed {
                     message: format!(
@@ -691,20 +743,8 @@ pub(crate) fn remove_stale_cache_temps(
                 return;
             }
         };
-        #[cfg(target_os = "linux")]
-        let base = &pinned;
-        #[cfg(windows)]
-        let Some(base) = pinned.last() else {
-            report(RepositoryWarning::CacheMaintenanceFailed {
-                message: format!(
-                    "cache: skipping stale temporary cleanup for {}: missing rooted ancestor",
-                    root.display()
-                ),
-            });
-            return;
-        };
         if let Some(name) = root.file_name() {
-            remove_stale_in_root(base, name, max_age);
+            remove_stale_in_root(&base, name, max_age);
         }
     }
     #[cfg(not(any(target_os = "linux", windows)))]
@@ -1003,10 +1043,67 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stale_cache_cleanup_follows_a_link_above_the_cache() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let real = dir.path().join("real");
+        let shard = RepoLayout::Cache
+            .type_dir(&real.join("cache").join("repo"), FileType::Index)
+            .join("aa");
+        fs::create_dir_all(&shard)?;
+        let temp = shard.join(format!("{}-tmp-xyz", hex('a')));
+        fs::write(&temp, b"killed writer")?;
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link)?;
+
+        let warnings = std::cell::RefCell::new(Vec::new());
+        let root = link.join("cache").join("repo");
+        remove_stale_cache_temps(&root, Duration::ZERO, &|w| warnings.borrow_mut().push(w));
+        assert!(!temp.exists());
+        // The type directories this cache does not have are no reason to warn.
+        assert_eq!(warnings.into_inner(), []);
+        Ok(())
+    }
+
+    /// Other processes must be able to rename files into the directories, and the directories
+    /// themselves, while the cleanup has them open. It then stays in the ones it opened.
+    #[cfg(windows)]
+    #[test]
+    fn stale_cache_cleanup_holds_nothing_against_other_processes() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let base = dir.path().join("cache");
+        let shard = RepoLayout::Cache
+            .type_dir(Path::new("repo"), FileType::Index)
+            .join("aa");
+        let name = format!("{}-tmp-xyz", hex('a'));
+        fs::create_dir_all(base.join(&shard))?;
+        fs::write(base.join(&shard).join(&name), b"killed writer")?;
+        let report = &crate::repository::log_read_warning;
+        let opened = CleanupDir::root(&base, report)?
+            .child("repo".as_ref())?
+            .child(FileType::Index.dirname().as_ref())?
+            .child("aa".as_ref())?;
+
+        let outside = dir.path().join("outside");
+        fs::write(&outside, b"new")?;
+        fs::rename(&outside, base.join(&shard).join(hex('a')))?;
+        let moved = dir.path().join("moved");
+        fs::create_dir(&moved)?;
+        fs::rename(base.join(&shard), moved.join("aa"))?;
+        fs::create_dir(base.join(&shard))?;
+        fs::write(base.join(&shard).join(&name), b"replacement")?;
+
+        opened.remove_stale_files(SystemTime::UNIX_EPOCH, Duration::ZERO, is_cache_temp_name);
+        assert!(!moved.join("aa").join(&name).exists());
+        assert_eq!(fs::read(base.join(&shard).join(&name))?, b"replacement");
+        Ok(())
+    }
+
     #[test]
     fn cache_temp_name_matches_atomic_file_writer() -> anyhow::Result<()> {
         let tmp = hodd_test_fixture::TestDir::new()?;
-        let file = super::super::AtomicFile::new(tmp.path(), &hex('a'))?;
+        let file = super::super::AtomicFile::new(tmp.path(), &hex('a'), None)?;
         let name = fs::read_dir(tmp.path())?
             .next()
             .transpose()?

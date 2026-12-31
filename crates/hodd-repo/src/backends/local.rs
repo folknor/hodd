@@ -330,6 +330,12 @@ impl LocalBackend {
             content.clone().reader(),
             Some(size.try_into().expect("size too large for u64")), // should not happen
             replace,
+            // Logged, not reported to the repository's warning sink. After a failed write the
+            // error is reported and stops the backup. After a successful one a name is left
+            // only where publishing fell back to a hard link and the unlink then failed. It
+            // keeps the file's space allocated until `hodd maintenance` removes it, which
+            // reports what it cannot remove, so a status warning would ask for nothing more.
+            None,
         )?;
         if !published {
             // The name is taken. Accept it only as the file listing would see it (a regular

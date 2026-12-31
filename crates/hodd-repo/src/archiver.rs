@@ -330,7 +330,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     /// is seen, a file being read stops at its next chunk, and no pack write starts (see
     /// [`Cancel`]). Reads already under way finish before the error is returned. The
     /// archive joins the pack writers and attempts to save pending index entries for
-    /// completed packs before returning.
+    /// completed packs before returning. If that save fails, the error returned says so.
     pub(crate) fn archive<R>(
         self,
         src: &R,
@@ -497,13 +497,11 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
                 packed
             }
             Err(err) => {
-                if let Err(save_err) = saved {
-                    log::debug!(
-                        "could not save the stopped backup's index: {}",
-                        save_err.display_log()
-                    );
-                }
-                return Err(err);
+                return Err(match saved {
+                    Ok(()) => err,
+                    // Every stage that records a cause is joined.
+                    Err(save) => with_index_save_failure(cancel.take_cause().unwrap_or(err), &save),
+                });
             }
         };
         stats.apply(&mut summary, BlobType::Data);
@@ -549,6 +547,27 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         Ok(self.snap)
     }
 }
+
+/// Adds the failed index save of a stopped backup to the error that stopped it.
+///
+/// The detail is unused context, so it renders after the kind and code of `err` but before
+/// its causes. It is cut to [`INDEX_SAVE_FAILURE_BYTES`] because the worker cuts the whole
+/// report to a few KiB. That is best effort: a very long `err` can still lose its end.
+#[allow(
+    clippy::unnecessary_box_returns,
+    reason = "RusticResult boxes its error"
+)]
+fn with_index_save_failure(err: Box<RusticError>, save: &RusticError) -> Box<RusticError> {
+    let mut detail = save.display_log();
+    detail.truncate(detail.floor_char_boundary(INDEX_SAVE_FAILURE_BYTES));
+    err.append_guidance_line(
+        "The index of packs already written could not be saved either, so the next backup may upload their content again.",
+    )
+    .attach_context("index_save_failure", detail)
+}
+
+/// The most of a failed index save that the error of a stopped backup quotes.
+const INDEX_SAVE_FAILURE_BYTES: usize = 1024;
 
 /// The bytes a file stage result holds for the observer: its content list.
 fn file_output_bytes<U>(
@@ -617,6 +636,7 @@ mod tests {
         inner: LocalBackend,
         packs_before_failure: AtomicUsize,
         cancel_after_write: Option<(FileType, ArchiveCancellation)>,
+        fail_index: bool,
     }
 
     impl ReadBackend for FailingPacks {
@@ -658,6 +678,9 @@ mod tests {
                     .is_err()
             {
                 return Err(RusticError::new(ErrorKind::Backend, "pack write failed"));
+            }
+            if self.fail_index && file.file_type() == FileType::Index {
+                return Err(RusticError::new(ErrorKind::Backend, "index write failed"));
             }
             self.inner.write_bytes(file, id, content)?;
             if let Some((kind, cancel)) = &self.cancel_after_write
@@ -773,6 +796,7 @@ mod tests {
             inner: LocalBackend::new(dir.path().to_str().unwrap()),
             packs_before_failure: AtomicUsize::new(usize::MAX),
             cancel_after_write: None,
+            fail_index: false,
         });
         let config = ConfigOptions {
             set_chunker: Some(Chunker::FixedSize),
@@ -905,6 +929,7 @@ mod tests {
             inner: LocalBackend::new(dir.path().to_str().unwrap()),
             packs_before_failure: AtomicUsize::new(usize::MAX),
             cancel_after_write: Some((kind, cancellation.clone())),
+            fail_index: false,
         });
         let repo = Repository::new(&RepositoryOptions::default(), backend.clone())
             .init("test", &KeyOptions::cheap_kdf(), &ConfigOptions::default())?
@@ -941,6 +966,44 @@ mod tests {
     #[test]
     fn cancellation_during_index_save_prevents_snapshot_publication() -> anyhow::Result<()> {
         assert_cancelled_after_write(FileType::Index)
+    }
+
+    /// Stopped by its second pack write or from outside after the first one.
+    #[test]
+    fn a_stopped_backup_reports_that_its_index_was_not_saved() -> anyhow::Result<()> {
+        for cancelled in [false, true] {
+            let dir = hodd_test_fixture::TestDir::new()?;
+            let cancellation = ArchiveCancellation::default();
+            let backend = Arc::new(FailingPacks {
+                inner: LocalBackend::new(dir.path()),
+                packs_before_failure: AtomicUsize::new(1),
+                cancel_after_write: cancelled.then(|| (FileType::Pack, cancellation.clone())),
+                fail_index: true,
+            });
+            let err = Repository::new(&RepositoryOptions::default(), backend.clone())
+                .init("test", &KeyOptions::cheap_kdf(), &ConfigOptions::default())?
+                .to_indexed_ids()?
+                .archive(
+                    &BackupOptions::default().cancellation(cancellation),
+                    None,
+                    &MisstatedSource(vec![(40, 40)]),
+                    SnapshotOptions::default().to_snapshot()?,
+                    &crate::diagnostics::Recorded::default(),
+                )
+                .unwrap_err();
+            let (kind, first) = if cancelled {
+                (ErrorKind::Stopped, "The backup was cancelled.")
+            } else {
+                (ErrorKind::Backend, "pack write failed")
+            };
+            assert_eq!(err.kind(), kind);
+            let report = err.display_log();
+            assert!(report.contains(first), "{report}");
+            assert!(report.contains("could not be saved either"), "{report}");
+            assert!(report.contains("index write failed"), "{report}");
+            assert_eq!(backend.list_with_size(FileType::Pack)?.len(), 1);
+        }
+        Ok(())
     }
 
     /// Files whose stat size is not the length their reader returns: each pair is

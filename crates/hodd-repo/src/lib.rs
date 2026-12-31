@@ -68,6 +68,9 @@ pub(crate) mod observe;
 pub(crate) mod parallelism;
 mod pipeline;
 mod randomness;
+#[cfg(windows)]
+#[doc(hidden)]
+pub mod relative;
 /// Structs which are saved in JSON or binary format in the repository
 pub mod repofile;
 pub(crate) mod repository;

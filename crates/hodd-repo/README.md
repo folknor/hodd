@@ -351,12 +351,14 @@ in this directory, copied from upstream). hodd's changes are under the same term
   published that a no-replace write accepts (open limitations; not yet run on Windows).
   The cache does not sync directories: a lost cache file is fetched again.
   The crate denies unsafe code by default, with scoped allowances for platform calls
-  in `durable` and Linux cache cleanup in `backend::layout`.
+  in `durable`, cache cleanup in `backend::layout` and the Windows opens relative to a
+  directory handle in `relative`, which `hodd-source` uses too.
 - `hodd_repo::durable::TempFile` handles temporary-file creation, cleanup and
   publication. It creates a file exclusively beside its destination, using a caller
   prefix followed by 32 lowercase hex digits, and retries collisions. The default
   Unix mode is `0666` subject to the umask. Dropping an unpublished temporary closes
-  and removes it and logs cleanup failures. The local backend and cache use
+  and removes it. The cache reports a failure of that to its warning sink; elsewhere it
+  is logged. The local backend and cache use
   `AtomicFile` as a wrapper over `TempFile` with names of the form
   `<stem>-tmp-<random>`. They publish through `TempFile::commit`,
   which syncs the file and supports publishing without replacing an existing target.
@@ -370,8 +372,11 @@ in this directory, copied from upstream). hodd's changes are under the same term
 - On Unix, `durable::sync_dir` and `durable::sync_up_to` sync the local backend's
   directories directly. An empty path syncs the current directory.
 - A cache root that is a symlink or reparse point is refused, and stale-temp cleanup
-  walks pinned directories, never follows links and (on Linux) never crosses a mount,
-  so it cannot reach a local repository's files through an alias.
+  works from open directory handles. Links above the cache root are followed, as by every
+  cache access. Below it the cleanup never follows a link and (on Linux, through
+  `openat2`) never crosses a mount, so it cannot reach a local repository's files through
+  an alias. Where `openat2` is missing it is skipped with a warning. On Windows it holds
+  no directory against other processes' renames.
 - Opening the cache evicts, best effort, temporary files of killed writers older than a
   day (`<id>-tmp-*` in the shard folders of its type folders, skipping folders that are
   symbolic links and never removing a link). It does not coordinate with writers: one
@@ -517,7 +522,7 @@ in this directory, copied from upstream). hodd's changes are under the same term
   queued for writing, and waits for a write already in progress and its registration
   with the shared indexer. On a stopped backup the archiver joins both pack writers and
   attempts to save the pending index entries for packs already written before it
-  returns the original error; a failure of that save is only logged.
+  returns the original error; if that save fails, the returned error says so.
   Both worker threads are joined (`finalize` and drop), so no pack write outlives its
   packer. `Packer` and `FileArchiver` are no longer `Clone`, and the pack id is hashed by
   the packer thread, not the writer. Packer and archiver construction can fail if a

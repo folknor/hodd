@@ -58,7 +58,9 @@ const SUFFIX_LEN: usize = 32;
 /// A temporary file `<prefix><32 lower-case hex>` beside the file it will become.
 ///
 /// It is created exclusively, written by the caller, then published by a rename.
-/// Dropping it unpublished closes it and removes its name, logging a failure.
+/// Dropping it unpublished closes it and removes its name. No returned error carries a
+/// failure of that, so it goes to the [`CleanupReport`] the file was given, or else to
+/// the log.
 ///
 /// This is the one implementation of "write a temporary, publish it by rename" in the
 /// workspace: the local backend and the cache publish through `TempFile::commit`
@@ -66,7 +68,6 @@ const SUFFIX_LEN: usize = 32;
 /// password file through [`TempFile::replace_durably`]. Leftovers of killed writers are
 /// removed by [`remove_leftovers`] where an owner's lock makes that safe. Those in a
 /// repository wait for offline maintenance (see `write_atomically`).
-#[derive(Debug)]
 pub struct TempFile {
     // Closed before the name is removed or renamed, including on Windows.
     file: Option<File>,
@@ -74,6 +75,19 @@ pub struct TempFile {
     prefix: String,
     /// Empty once the name no longer belongs to this value.
     path: PathBuf,
+    report: Option<CleanupReport>,
+}
+
+/// Receives the message of a temporary file that could not be removed. Must not panic: it
+/// is called from a drop.
+pub(crate) type CleanupReport = Box<dyn Fn(String) + Send + Sync>;
+
+impl std::fmt::Debug for TempFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TempFile")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Opens a new file exclusively (`create_new`) at the given path; [`TempFile::create`]
@@ -143,6 +157,7 @@ impl TempFile {
                         dir: dir.to_path_buf(),
                         prefix: prefix.to_string(),
                         path,
+                        report: None,
                     });
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
@@ -158,6 +173,12 @@ impl TempFile {
             io::ErrorKind::AlreadyExists,
             format!("no free temporary file name in {}", dir.display()),
         ))
+    }
+
+    /// Sends a failed cleanup to `report` instead of the log.
+    pub(crate) fn report_cleanup_to(mut self, report: Option<CleanupReport>) -> Self {
+        self.report = report;
+        self
     }
 
     /// The temporary file's current path.
@@ -314,19 +335,9 @@ impl TempFile {
                 self.path.clear();
                 Ok(true)
             }
-            // Linked: the target is published and the temporary name is still ours.
-            Ok(false) => {
-                if let Err(err) = self.discard() {
-                    log::warn!("{err}");
-                }
-                Ok(true)
-            }
-            Err(err) if !replace && err.kind() == io::ErrorKind::AlreadyExists => {
-                if let Err(cleanup) = self.discard() {
-                    log::warn!("{cleanup}");
-                }
-                Ok(false)
-            }
+            // Linked: the target is published and the drop removes the temporary name.
+            Ok(false) => Ok(true),
+            Err(err) if !replace && err.kind() == io::ErrorKind::AlreadyExists => Ok(false),
             Err(err) => Err(self.fail(err)),
         }
     }
@@ -349,12 +360,21 @@ impl Drop for TempFile {
             && let Err(err) = std::fs::remove_file(&self.path)
             && err.kind() != io::ErrorKind::NotFound
         {
-            log::warn!(
-                "Could not remove temporary file {}: {err}",
+            let message = format!(
+                "could not remove temporary file {}: {err}",
                 self.path.display()
             );
+            match &self.report {
+                Some(report) => report(message),
+                None => log_cleanup_failure(&message),
+            }
         }
     }
+}
+
+/// For temporaries without a [`CleanupReport`] and for [`remove_leftovers`].
+fn log_cleanup_failure(message: &str) {
+    log::warn!("{message}");
 }
 
 /// Whether `name` is exactly `prefix` followed by the random part [`TempFile`] gives it.
@@ -377,10 +397,16 @@ pub(crate) fn is_temp_name(name: &str, prefix: &str) -> bool {
 ///
 /// Failures are logged, never returned: housekeeping does not fail the write it precedes.
 pub fn remove_leftovers(dir: &Path, prefix: &str) {
+    let unlisted = |e: &io::Error| {
+        log_cleanup_failure(&format!(
+            "listing {} for leftover temporaries: {e}",
+            dir.display()
+        ));
+    };
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) => {
-            log::warn!("listing {} for leftover temporaries: {e}", dir.display());
+            unlisted(&e);
             return;
         }
     };
@@ -388,7 +414,7 @@ pub fn remove_leftovers(dir: &Path, prefix: &str) {
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
-                log::warn!("listing {} for leftover temporaries: {e}", dir.display());
+                unlisted(&e);
                 continue;
             }
         };
@@ -402,14 +428,14 @@ pub fn remove_leftovers(dir: &Path, prefix: &str) {
         match entry.file_type() {
             Ok(t) if t.is_file() => {
                 if let Err(e) = std::fs::remove_file(entry.path()) {
-                    log::warn!(
+                    log_cleanup_failure(&format!(
                         "removing leftover temporary {}: {e}",
                         entry.path().display()
-                    );
+                    ));
                 }
             }
             Ok(_) => {}
-            Err(e) => log::warn!("inspecting {}: {e}", entry.path().display()),
+            Err(e) => log_cleanup_failure(&format!("inspecting {}: {e}", entry.path().display())),
         }
     }
 }
@@ -808,6 +834,24 @@ mod tests {
             assert_eq!(std::fs::read(&target)?, b"first");
             assert_eq!(names(dir.path())?, ["out"]);
         }
+        Ok(())
+    }
+
+    /// A directory in the temporary's place cannot be removed as a file.
+    #[test]
+    fn a_failed_cleanup_goes_to_the_report() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let (tx, messages) = std::sync::mpsc::channel();
+        let mut tmp = TempFile::create(dir.path(), ".t.tmp-")?
+            .report_cleanup_to(Some(Box::new(move |message| _ = tx.send(message))));
+        let path = tmp.path().to_path_buf();
+        drop(tmp.file.take());
+        std::fs::remove_file(&path)?;
+        std::fs::create_dir(&path)?;
+        drop(tmp);
+        let message = messages.try_recv()?;
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(messages.try_recv().is_err());
         Ok(())
     }
 

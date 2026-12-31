@@ -23,6 +23,7 @@ use crate::{
     backend::node::Node,
     blob::BlobType,
     crypto::hasher::{Hasher, hash},
+    durable::CleanupReport,
     error::{ErrorCode, ErrorKind, RusticError, RusticResult},
     id::Id,
     units::{KIB_U32, MIB_U32},
@@ -133,6 +134,9 @@ pub(crate) fn check_id(tpe: FileType, id: &Id, actual: Id) -> RusticResult<()> {
 /// the function returns `Ok(false)` without touching `target`; otherwise it returns
 /// `Ok(true)`.
 ///
+/// `report` receives a failed removal of the temporary file that no returned error carries;
+/// `None` logs it.
+///
 /// # Errors
 ///
 /// * If the temporary file could not be created, written, sized or synced.
@@ -144,8 +148,9 @@ pub(crate) fn write_atomically(
     mut reader: impl Read,
     length: Option<u64>,
     replace: bool,
+    report: Option<CleanupReport>,
 ) -> RusticResult<bool> {
-    let mut file = AtomicFile::new(dir, stem)?;
+    let mut file = AtomicFile::new(dir, stem, report)?;
     if let Some(length) = length {
         file.0
             .file_mut()
@@ -428,14 +433,15 @@ pub(crate) fn io_err(what: &'static str, path: &Path, err: io::Error) -> Box<Rus
 }
 
 impl AtomicFile {
-    /// Creates the temporary file `<stem>-tmp-<random>` in `dir`.
+    /// Creates the temporary file `<stem>-tmp-<random>` in `dir`; see [`write_atomically`]
+    /// for `report`.
     ///
     /// # Errors
     ///
     /// * If the file could not be created.
-    pub(crate) fn new(dir: &Path, stem: &str) -> RusticResult<Self> {
+    pub(crate) fn new(dir: &Path, stem: &str, report: Option<CleanupReport>) -> RusticResult<Self> {
         crate::durable::TempFile::create(dir, &format!("{stem}{TEMP_INFIX}"))
-            .map(Self)
+            .map(|file| Self(file.report_cleanup_to(report)))
             .map_err(|err| io_err("Failed to create a temporary file in `{path}`.", dir, err))
     }
 
@@ -1130,9 +1136,9 @@ mod atomic_file_tests {
         let target = dir.path().join("store");
         fs::write(&target, b"old")?;
         let reader = Read::chain(b"partial".as_slice(), BrokenReader);
-        assert!(write_atomically(dir.path(), "store", &target, reader, None, true).is_err());
+        assert!(write_atomically(dir.path(), "store", &target, reader, None, true, None).is_err());
         let missing_parent = target.join("missing");
-        let file = AtomicFile::new(dir.path(), "store")?;
+        let file = AtomicFile::new(dir.path(), "store", None)?;
         assert!(file.commit(&missing_parent, true).is_err());
         assert_eq!(fs::read(&target)?, b"old");
         assert_eq!(
@@ -1151,7 +1157,7 @@ mod atomic_file_tests {
         let target = dir.path().join("store");
         for (content, published) in [(b"first".as_slice(), true), (b"second".as_slice(), false)] {
             assert_eq!(
-                write_atomically(dir.path(), "store", &target, content, None, false)?,
+                write_atomically(dir.path(), "store", &target, content, None, false, None)?,
                 published
             );
             assert_eq!(fs::read(&target)?, b"first");
@@ -1183,7 +1189,8 @@ mod atomic_file_tests {
             &target,
             new,
             None,
-            false
+            false,
+            None
         )?);
         assert_eq!(fs::read(&target)?, b"old");
         assert!(write_atomically(
@@ -1192,7 +1199,8 @@ mod atomic_file_tests {
             &target,
             new,
             None,
-            true
+            true,
+            None
         )?);
         let mut old = Vec::new();
         _ = reader.read_to_end(&mut old)?;

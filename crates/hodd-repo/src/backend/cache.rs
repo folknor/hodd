@@ -38,7 +38,7 @@ const CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
 /// Makes `dir`'s `CACHEDIR.TAG` begin with the specification's signature line: a tag
 /// that does is kept as it is, anything else (missing, or left empty or torn by a
 /// failed write) is replaced atomically with [`CACHEDIR_TAG`].
-fn ensure_cachedir_tag(dir: &Path) -> io::Result<()> {
+fn ensure_cachedir_tag(dir: &Path, warnings: &ReadWarningSink) -> io::Result<()> {
     use std::io::{Read, Write};
     let path = dir.join("CACHEDIR.TAG");
     let signature = CACHEDIR_TAG.lines().next().unwrap_or_default().as_bytes();
@@ -55,7 +55,8 @@ fn ensure_cachedir_tag(dir: &Path) -> io::Result<()> {
     if head == signature {
         return Ok(());
     }
-    let mut tmp = crate::durable::TempFile::create(dir, CACHEDIR_TAG_TEMP_PREFIX)?;
+    let mut tmp = crate::durable::TempFile::create(dir, CACHEDIR_TAG_TEMP_PREFIX)?
+        .report_cleanup_to(Some(report_leftover(warnings)));
     tmp.write_all(CACHEDIR_TAG.as_bytes())?;
     _ = tmp.commit(&path, true)?;
     Ok(())
@@ -163,7 +164,10 @@ impl CachedBackend {
         let (data, first) = read_verified(&*self.be, tpe, id, limit)
             .map_err(|fault| with_cached_failure(fault.into_error(), cached_failure.as_deref()))?;
         // Failures only warn, the data is still returned.
-        if let Err(err) = self.cache.write_bytes(tpe, id, &data.clone().into()) {
+        if let Err(err) = self
+            .cache
+            .write_bytes(tpe, id, &data.clone().into(), warnings)
+        {
             report_cache_write_failure(warnings, tpe, id, &err);
         }
         drop(guard);
@@ -439,7 +443,10 @@ impl FileSink for Fill<'_> {
         // a fresh temporary file: the old one, with whatever a broken attempt left in it,
         // is removed when dropped
         self.file = None;
-        self.file = match self.cache.begin_write(self.tpe, self.id) {
+        self.file = match self
+            .cache
+            .begin_write(self.tpe, self.id, self.read_warnings)
+        {
             Ok(file) => Some(file),
             Err(err) => {
                 report_cache_write_failure(self.read_warnings, self.tpe, self.id, &err);
@@ -496,6 +503,16 @@ fn report_cache_removal_failure(
     });
 }
 
+/// Reports a temporary cache file that a drop could not remove.
+fn report_leftover(warnings: &ReadWarningSink) -> crate::durable::CleanupReport {
+    let warnings = Arc::clone(warnings);
+    Box::new(move |message| {
+        warnings(RepositoryWarning::CacheMaintenanceFailed {
+            message: format!("cache: {message}"),
+        });
+    })
+}
+
 /// Adds the failure of the cached copy to the error of the store copy.
 #[allow(
     clippy::unnecessary_box_returns,
@@ -534,7 +551,10 @@ impl WriteBackend for CachedBackend {
         }
         self.be.write_bytes(file, id, content.clone())?;
         let _guard = self.lock_pool.lock(*id);
-        if let Err(err) = self.cache.write_bytes(tpe, id, &content) {
+        if let Err(err) = self
+            .cache
+            .write_bytes(tpe, id, &content, &self.read_warnings)
+        {
             report_cache_write_failure(&self.read_warnings, tpe, id, &err);
         }
         Ok(())
@@ -640,7 +660,7 @@ impl Cache {
         })?;
 
         if let Some(cache_base) = path.parent() {
-            ensure_cachedir_tag(cache_base).map_err(|err| {
+            ensure_cachedir_tag(cache_base, read_warnings).map_err(|err| {
                 RusticError::with_source(
                     ErrorKind::InputOutput,
                     "Failed to ensure cache directory tag at `{path}`",
@@ -832,7 +852,8 @@ impl Cache {
     ///
     /// * `tpe` - The type of the file.
     /// * `id` - The id of the file.
-    /// * `buf` - The data to write.
+    /// * `content` - The data to write.
+    /// * `warnings` - Receives a temporary file that could not be removed.
     ///
     /// # Errors
     ///
@@ -842,6 +863,7 @@ impl Cache {
         tpe: FileType,
         id: &Id,
         content: &BytesList,
+        warnings: &ReadWarningSink,
     ) -> RusticResult<()> {
         trace!("cache writing tpe: {tpe:?}, id: {}", id.short());
         let dir = self.create_dir(tpe, id)?;
@@ -853,6 +875,7 @@ impl Cache {
             content.clone().reader(),
             None,
             true,
+            Some(report_leftover(warnings)),
         )
         .map(|_| ())
     }
@@ -873,15 +896,22 @@ impl Cache {
     }
 
     /// Starts writing the given file as it arrives: the returned temporary file becomes
-    /// the cached copy only through [`Cache::commit`], and is removed if dropped.
+    /// the cached copy only through [`Cache::commit`], and is removed if dropped. If that
+    /// fails, `warnings` is told.
     ///
     /// # Errors
     ///
     /// * If the temporary file could not be created.
-    fn begin_write(&self, tpe: FileType, id: &Id) -> RusticResult<AtomicFile> {
+    fn begin_write(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        warnings: &ReadWarningSink,
+    ) -> RusticResult<AtomicFile> {
         AtomicFile::new(
             &self.create_dir(tpe, id)?,
             &RepoLayout::Cache.filename(tpe, id),
+            Some(report_leftover(warnings)),
         )
     }
 
@@ -946,11 +976,11 @@ mod tests {
         let dir = hodd_test_fixture::TestDir::new()?;
         let tag = dir.path().join("CACHEDIR.TAG");
         fs::write(&tag, "Signature: 8a47")?;
-        ensure_cachedir_tag(dir.path())?;
+        ensure_cachedir_tag(dir.path(), &test_warning_sink())?;
         assert_eq!(fs::read_to_string(&tag)?, CACHEDIR_TAG);
         let custom = "Signature: 8a477f597d28d172789f06886806bc55\n# mine\n";
         fs::write(&tag, custom)?;
-        ensure_cachedir_tag(dir.path())?;
+        ensure_cachedir_tag(dir.path(), &test_warning_sink())?;
         assert_eq!(fs::read_to_string(&tag)?, custom);
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);
         Ok(())
@@ -1021,7 +1051,11 @@ mod tests {
         fs::remove_dir(cache.location())?;
         let id = Id::random()?;
         let content = Bytes::from_static(b"pack").into();
-        assert!(cache.write_bytes(FileType::Pack, &id, &content).is_err());
+        assert!(
+            cache
+                .write_bytes(FileType::Pack, &id, &content, &test_warning_sink())
+                .is_err()
+        );
         assert!(!cache.location().exists());
         Ok(())
     }
@@ -1051,7 +1085,7 @@ mod tests {
         // same length, so the size comparison against the listing would not catch it
         let bad = vec![0_u8; good.len()];
         cache
-            .write_bytes(FileType::Snapshot, &id, &bad.into())
+            .write_bytes(FileType::Snapshot, &id, &bad.into(), &test_warning_sink())
             .unwrap();
 
         let be = cached(&cache, good.clone(), 1);
@@ -1107,7 +1141,12 @@ mod tests {
         assert_eq!(cache.read_full(FileType::Pack, &id).unwrap(), None);
 
         cache
-            .write_bytes(FileType::Pack, &id, &pack.clone().into())
+            .write_bytes(
+                FileType::Pack,
+                &id,
+                &pack.clone().into(),
+                &test_warning_sink(),
+            )
             .unwrap();
         assert_eq!(
             be.read_full_at_most(FileType::Pack, &id, u32::MAX).unwrap(),
@@ -1121,7 +1160,7 @@ mod tests {
         let (_dir, cache) = cache()?;
         let pack = Bytes::from_static(b"a pack");
         let id = hash(&pack);
-        cache.write_bytes(FileType::Pack, &id, &pack.into())?;
+        cache.write_bytes(FileType::Pack, &id, &pack.into(), &test_warning_sink())?;
 
         let mock = ScriptedBackend::new(|call| match call {
             Call::List(FileType::Pack) => Ok(Reply::List(Vec::new())),
@@ -1172,7 +1211,7 @@ mod tests {
         let (_dir, cache) = cache()?;
         let data = Bytes::from_static(b"a pack");
         let id = hash(&data);
-        cache.write_bytes(FileType::Pack, &id, &data.into())?;
+        cache.write_bytes(FileType::Pack, &id, &data.into(), &test_warning_sink())?;
 
         cache.remove(FileType::Pack, &id)?;
         cache.remove(FileType::Pack, &id)?;
@@ -1210,7 +1249,12 @@ mod tests {
         let pack: Bytes = (0..100_u8).collect::<Vec<_>>().into();
         let id = hash(&pack);
         cache
-            .write_bytes(FileType::Pack, &id, &vec![0_u8; pack.len()].into())
+            .write_bytes(
+                FileType::Pack,
+                &id,
+                &vec![0_u8; pack.len()].into(),
+                &test_warning_sink(),
+            )
             .unwrap();
         let wanted = pack.slice(10..20);
         let check = |data: Bytes| {
@@ -1294,7 +1338,12 @@ mod tests {
         let (_dir, cache) = cache()?;
         let id = Id::random()?;
         cache
-            .write_bytes(FileType::Pack, &id, &vec![0_u8; 100].into())
+            .write_bytes(
+                FileType::Pack,
+                &id,
+                &vec![0_u8; 100].into(),
+                &test_warning_sink(),
+            )
             .unwrap();
         assert_eq!(
             cache.read_partial(FileType::Pack, &id, 90, 10).unwrap(),
@@ -1316,7 +1365,12 @@ mod tests {
         let pack: Bytes = (0..100_u8).collect::<Vec<_>>().into();
         let id = hash(&pack);
         cache
-            .write_bytes(FileType::Pack, &id, &pack.slice(..50).into())
+            .write_bytes(
+                FileType::Pack,
+                &id,
+                &pack.slice(..50).into(),
+                &test_warning_sink(),
+            )
             .unwrap();
 
         let be = cached(&cache, pack.clone(), 1);
@@ -1426,7 +1480,7 @@ mod tests {
         let content = Bytes::from_static(b"content");
         let id = hash(&content);
         cache
-            .write_bytes(FileType::Index, &id, &content.into())
+            .write_bytes(FileType::Index, &id, &content.into(), &test_warning_sink())
             .unwrap();
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode();
         let plain = dir.path().join("plain");
@@ -1470,7 +1524,7 @@ mod tests {
             "#,
         )?;
         _ = File::create(&plain)?;
-        cache.write_bytes(FileType::Index, &id, &content.into())?;
+        cache.write_bytes(FileType::Index, &id, &content.into(), &test_warning_sink())?;
         powershell(
             r"
             $ErrorActionPreference = 'Stop'
@@ -1517,7 +1571,12 @@ mod tests {
                 _ = s.spawn(|| {
                     for _ in 0..10 {
                         cache
-                            .write_bytes(FileType::Pack, &id, &content.clone().into())
+                            .write_bytes(
+                                FileType::Pack,
+                                &id,
+                                &content.clone().into(),
+                                &test_warning_sink(),
+                            )
                             .unwrap();
                     }
                 });

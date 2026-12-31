@@ -598,6 +598,7 @@ mod tests {
             FileType::Pack,
             &stale,
             &bytes::Bytes::from_static(b"pack").into(),
+            repo.dbe().read_warnings(),
         )?;
         assert!(cache.path(FileType::Pack, &stale).exists());
         let _indexed = repo.to_indexed_ids()?;

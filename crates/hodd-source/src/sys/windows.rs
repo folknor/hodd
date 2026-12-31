@@ -43,19 +43,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use hodd_repo::relative::{self, nt_error};
 use hodd_vss::filetime_to_system_time;
-use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT,
-    FILE_OPEN_NO_RECALL, FILE_OPEN_REPARSE_POINT, FILE_SEQUENTIAL_ONLY,
-    FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile, NtQueryEaFile,
+    FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN_NO_RECALL, FILE_SEQUENTIAL_ONLY,
+    NtQueryEaFile,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION,
-    ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_MR_MID_NOT_FOUND, ERROR_NO_MORE_FILES,
-    ERROR_NOT_SUPPORTED, ERROR_PRIVILEGE_NOT_HELD, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
-    NTSTATUS, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_BUFFER_OVERFLOW,
-    STATUS_BUFFER_TOO_SMALL, STATUS_EAS_NOT_SUPPORTED, STATUS_NO_EAS_ON_FILE, UNICODE_STRING,
+    ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED,
+    ERROR_PRIVILEGE_NOT_HELD, INVALID_HANDLE_VALUE, LocalFree, NTSTATUS, OBJ_CASE_INSENSITIVE,
+    STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL, STATUS_EAS_NOT_SUPPORTED,
+    STATUS_NO_EAS_ON_FILE,
 };
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
@@ -108,14 +107,6 @@ const MAX_STREAM_BUFFER_BYTES: usize = 1 << 24;
 const INITIAL_FINAL_PATH_UNITS: usize = 512;
 const FILESYSTEM_NAME_UNITS: usize = 64;
 const LEGACY_ID_FILESYSTEMS: [&str; 3] = ["FAT", "FAT32", "exFAT"];
-const OBJECT_ATTRIBUTES_LENGTH: u32 = {
-    let size = size_of::<OBJECT_ATTRIBUTES>();
-    assert!(size <= u32::MAX as usize);
-    #[allow(clippy::cast_possible_truncation)]
-    let length = size as u32;
-    length
-};
-
 /// Read the final component's directory entry, including for a junction.
 pub fn entry_name(path: &[u16]) -> Option<Vec<u16>> {
     let mut path = hodd_vss::path::verbatim_disk_path(path)?;
@@ -191,65 +182,9 @@ fn path_open(path: &Path, access: u32, flags: u32) -> io::Result<File> {
         .open(path)
 }
 
-/// [`open_relative_as`] with the exact name that was enumerated.
+/// [`relative::open`] with the exact name that was enumerated.
 fn open_relative(parent: &Dir, name: &OsStr, access: u32, options: u32) -> io::Result<File> {
-    open_relative_as(&parent.0, name, access, options, 0)
-}
-
-/// `NtCreateFile(parent, name)`: no follow, backup intent, synchronous I/O. `attributes` say
-/// how the name is matched.
-fn open_relative_as(
-    parent: &File,
-    name: &OsStr,
-    access: u32,
-    options: u32,
-    attributes: u32,
-) -> io::Result<File> {
-    let mut wide: Vec<u16> = name.encode_wide().collect();
-    if wide.is_empty() || wide.contains(&u16::from(b'\\')) {
-        return Err(io::Error::other("not a single path component"));
-    }
-    let bytes = u16::try_from(wide.len() * 2).map_err(|_| io::Error::other("name too long"))?;
-    let uname = UNICODE_STRING {
-        Length: bytes,
-        MaximumLength: bytes,
-        Buffer: wide.as_mut_ptr(),
-    };
-    let attrs = OBJECT_ATTRIBUTES {
-        Length: OBJECT_ATTRIBUTES_LENGTH,
-        RootDirectory: parent.as_raw_handle(),
-        ObjectName: &raw const uname,
-        Attributes: attributes,
-        SecurityDescriptor: std::ptr::null(),
-        SecurityQualityOfService: std::ptr::null(),
-    };
-    let mut handle: HANDLE = std::ptr::null_mut();
-    let mut iosb = IO_STATUS_BLOCK::default();
-    // SAFETY: every pointer refers to a live local for the duration of the call; the
-    // parent handle is borrowed from `parent`, which outlives the call.
-    let status = unsafe {
-        NtCreateFile(
-            &raw mut handle,
-            access | SYNCHRONIZE,
-            &raw const attrs,
-            &raw mut iosb,
-            std::ptr::null(),
-            0,
-            SHARE_ALL,
-            FILE_OPEN,
-            options
-                | FILE_OPEN_REPARSE_POINT
-                | FILE_OPEN_FOR_BACKUP_INTENT
-                | FILE_SYNCHRONOUS_IO_NONALERT,
-            std::ptr::null(),
-            0,
-        )
-    };
-    if status < 0 {
-        return Err(nt_error("NtCreateFile", status));
-    }
-    // SAFETY: NtCreateFile succeeded, so `handle` is an owned, open file handle.
-    Ok(unsafe { File::from_raw_handle(handle) })
+    relative::open(&parent.0, name, access, options, 0)
 }
 
 /// The handle to be listed must be a directory that is no link and has no recall attribute
@@ -596,19 +531,6 @@ fn is_os_error(e: &io::Error, code: u32) -> bool {
 /// A Win32 error code as an `io::Error`, carrying the code bit for bit.
 fn win32_error(code: u32) -> io::Error {
     io::Error::from_raw_os_error(code.cast_signed())
-}
-
-/// A failing NTSTATUS as an `io::Error`: its Win32 mapping, or, where there is none
-/// (`RtlNtStatusToDosError` answers `ERROR_MR_MID_NOT_FOUND`), the status itself in hex,
-/// so the original value is not lost. `op` names the call.
-fn nt_error(op: &str, status: NTSTATUS) -> io::Error {
-    // SAFETY: pure conversion function.
-    let code = unsafe { RtlNtStatusToDosError(status) };
-    if code == ERROR_MR_MID_NOT_FOUND {
-        io::Error::other(format!("{op}: NTSTATUS {:#010x}", status.cast_unsigned()))
-    } else {
-        win32_error(code)
-    }
 }
 
 /// Opens the metadata handle with as much access as the process gets. With
@@ -968,7 +890,7 @@ pub fn pin_at(
     policy: &WalkState,
 ) -> io::Result<Option<(Pinned, Stat)>> {
     let open = |access| {
-        open_relative_as(
+        relative::open(
             &parent.0,
             name,
             access,
