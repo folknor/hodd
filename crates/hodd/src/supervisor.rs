@@ -5,12 +5,13 @@
 //! losing the ability to clean up and report. Ending the source iterator early would
 //! look like ordinary EOF to the archiver and could publish an incomplete tree as complete.
 //!
-//! Before starting the worker, bind the journal to the opened repository, reconcile
-//! outstanding runs and do the upkeep of the state directory: the end of a run may be cut
+//! Before starting the worker, bind the journal to the opened repository, lock the repository,
+//! reconcile outstanding runs and do the upkeep of the state directory: the end of a run may be cut
 //! short, and what fails there can no longer reach the status. Run the before-snapshot hooks,
 //! then create VSS if configured. Leave cleanup time by stopping the worker at the soft
-//! deadline. Confirm its exit before releasing VSS, record the outcome in the journal, then
-//! run eligible after hooks and publish the final status.
+//! deadline. Confirm its exit, then that the repository was locked all along, before releasing
+//! VSS, record the outcome in the journal, then
+//! unlock the repository, run eligible after hooks and publish the final status.
 
 use std::collections::BTreeSet;
 use std::io::{self, BufRead, BufReader};
@@ -20,9 +21,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hodd_repo::SnapshotListing;
 use hodd_repo::jiff::{Timestamp, tz::TimeZone};
-use hodd_repo::repofile::SnapshotFile;
+use hodd_repo::repofile::{LockFile, LockId, SnapshotFile};
+use hodd_repo::{LockError, LockOwner, LockWaits, OpenStatus, Repository, SnapshotListing};
 use hodd_source::ValidatedExcludes;
 use hodd_vss::WriterFinding;
 
@@ -39,6 +40,9 @@ use crate::platform::{
 };
 use crate::protocol::tags::{ARTIFACT_CHECKS_TAG, HODD_TAG, MANIFEST_FAILURE_TAG, run_tag};
 use crate::protocol::{self, Artifact, Counts, FRAME_MAX, Job, Msg, ResolverSpec, WorkerResult};
+use crate::repo::RepoTarget;
+use crate::repo_lock::{self, Keeper, Pace};
+use crate::rest::Budget;
 use crate::run_id::RunId;
 use crate::state::StateDir;
 use crate::status::limits::{MESSAGE_BYTES, bounded, shorten};
@@ -52,6 +56,10 @@ use diagnostics::{Diagnostics, RepositoryWarnings};
 /// configurable for tests: no test process can refuse a kill, so a shorter bound would
 /// exercise nothing; `settle`'s unit tests cover the unconfirmed-exit outcomes.
 const REAP_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long the confirmation of the repository lock, and its release, may each take. Room for a
+/// second try if one request gets no answer. See [`Run::lock_wait`].
+const LOCK_TIMEOUT: Duration = Duration::from_secs(45);
+const LOCK_LOST: &str = "the repository lock was removed while the backup ran, so it was stopped";
 /// Decoded worker messages queued between the reader and the supervisor. With
 /// [`FRAME_MAX`] this bounds what the queue can hold at about 256 MiB of wire payload.
 const QUEUE: usize = 8;
@@ -253,6 +261,10 @@ struct Run<'a> {
     writer_findings: Vec<String>,
     /// Whether a worker process may still read through the snapshot set.
     worker: Worker,
+    /// The run's lock in the repository, until it is released.
+    lock: Option<Keeper>,
+    /// The repository was locked, and that the lock outlived the worker is not confirmed.
+    lock_unproven: bool,
     /// A step before the worker gave no result ([`step::Lost::running`]), so its thread may
     /// still run when the process ends.
     step_lost: &'a mut bool,
@@ -413,6 +425,8 @@ enum Hooks {
 enum Stop {
     Deadline,
     Interrupt,
+    /// The repository lock was removed under the run.
+    LockLost,
 }
 
 /// Longest wait for the worker's stderr to end after its exit was confirmed. Its group is
@@ -661,7 +675,9 @@ fn backup_inner(cfg: &Config, args: Args, step_lost: &mut bool) -> Exit {
         };
         let now = started.to_zoned_datetime(zone);
         // Reserve the same cleanup slack for manual and scheduled runs. The allowance
-        // is an admission estimate, since synchronous work can outlast the deadline.
+        // is an admission estimate, since synchronous work can outlast the deadline. What
+        // keeps restic from pruning under a backup is the lock in the repository. The window
+        // keeps a backup from blocking maintenance, or from losing its server to it.
         let allowance = Duration::from_secs(task_time_limit_minutes(cfg.max_runtime) * 60);
         log::info!("evaluating no-start-after at {now}");
         if w.intersects(&now, allowance) {
@@ -775,6 +791,8 @@ fn backup_inner(cfg: &Config, args: Args, step_lost: &mut bool) -> Exit {
         writers: Vec::new(),
         writer_findings: Vec::new(),
         worker: Worker::NotSpawned,
+        lock: None,
+        lock_unproven: false,
         step_lost,
     };
     for warning in log_warning.into_iter().chain(history.warnings) {
@@ -915,10 +933,11 @@ fn reconciled_entry(
             // Freshness uses the snapshot time even if we discover it much later.
             let mut e = Entry::at(&open.run_id, State::Committed, s.time.timestamp());
             e.snapshot_id = Some(hex_id(s));
-            // Without proof that the backup is complete it does not count as one.
+            // Without proof that the backup is complete it does not count as one. Under a lock
+            // that may have been lost, its data can have been pruned, which it cannot show.
             e.quality = Some(match Evidence::of(s) {
-                Evidence::Complete => Quality::Complete,
-                Evidence::Partial | Evidence::Unknown => Quality::Partial,
+                Evidence::Complete if !open.unproven => Quality::Complete,
+                Evidence::Complete | Evidence::Partial | Evidence::Unknown => Quality::Partial,
             });
             e
         }
@@ -929,6 +948,7 @@ fn reconciled_entry(
         None => Entry::new(&open.run_id, State::Not),
     };
     e.reconciled = true;
+    e.unproven = open.unproven;
     Ok(e)
 }
 
@@ -1170,6 +1190,13 @@ impl Run<'_> {
         }
         // Taken before the listing, so a failed listing still runs without a parent.
         let master_key = repo.master_key();
+        // Before the listing: the parent and the index the worker loads must not be pruned
+        // while this run builds on them. A dry run stores nothing that could.
+        if !self.args.dry_run
+            && let Err(exit) = self.lock_repository(&preflight, &repo, &target)
+        {
+            return exit;
+        }
         // Reuse the reconciliation listing for parent selection.
         const LISTING: &str = "the snapshot listing";
         let listed = match self.step(&preflight, LISTING, move || repo.get_all_snapshots()) {
@@ -1314,6 +1341,165 @@ impl Run<'_> {
             return self.interrupted();
         }
         self.run_worker(job)
+    }
+
+    /// Takes the run's lock in the repository. `Err` is the run's exit.
+    ///
+    /// The journal says so before anything else is done: a run that ends without a word from
+    /// here on may have lost the lock.
+    fn lock_repository(
+        &mut self,
+        preflight: &Preflight,
+        repo: &Repository<OpenStatus>,
+        target: &RepoTarget,
+    ) -> Result<(), Exit> {
+        const LOCK: &str = "the repository lock";
+        let keeper = Keeper::start(Pace::default()).map_err(|err| {
+            self.diagnostics.error(format!("{LOCK}: {err}"));
+            Exit::Fatal
+        })?;
+        // The machine's own name, whatever `host` says: restic on a machine of the same name
+        // looks for the process.
+        let hostname = crate::platform::machine_host_name()
+            .map(|name| name.trim().to_owned())
+            .unwrap_or_default();
+        // The step itself hands the lock over. If the run gives the step up, the release at its
+        // end still finds the lock, or removes it as soon as it arrives.
+        let keep = keeper.keep();
+        self.lock = Some(keeper);
+        let taken = {
+            let (repo, target) = (repo.clone(), target.clone());
+            // Of its own: the lock is refreshed and released past the soft deadline.
+            let budget = Budget::new(self.deadline);
+            let owner = LockOwner {
+                hostname: hostname.clone(),
+                username: run_tag(&self.run_id),
+                pid: std::process::id(),
+            };
+            self.step(preflight, LOCK, move || {
+                let be = target
+                    .lock_backend(budget)
+                    .map_err(|err| (Exit::Fatal, format!("{LOCK}: {err:#}")))?;
+                let (lock, others) =
+                    repo.lock(be, owner, LockWaits::default())
+                        .map_err(|err| match err {
+                            LockError::Exclusive(..) => {
+                                (Exit::RepositoryLocked, repo_lock::describe(&err))
+                            }
+                            LockError::Lost | LockError::Failed(_) => (
+                                Exit::Fatal,
+                                format!("{LOCK}: {}", repo_lock::describe(&err)),
+                            ),
+                        })?;
+                keep(lock);
+                Ok(others)
+            })
+        };
+        let others = match taken {
+            Ok(Ok(taken)) => taken,
+            Ok(Err((exit, message))) => {
+                self.lock = None;
+                self.absorb(preflight);
+                if exit != Exit::RepositoryLocked
+                    && let Some(exit) = self.preflight_stopped(&preflight.budget, LOCK, &message)
+                {
+                    return Err(exit);
+                }
+                self.diagnostics.error(message);
+                return Err(exit);
+            }
+            Err(exit) => return Err(exit),
+        };
+        self.absorb(preflight);
+        log::info!("repository locked");
+        self.lock_unproven = true;
+        self.report_abandoned_locks(&hostname, &others);
+        let locked = Entry {
+            unproven: true,
+            ..Entry::new(&self.run_id, State::Started)
+        };
+        self.journal.append(&locked).map_err(|err| {
+            self.journal_intact = false;
+            self.diagnostics
+                .error(format!("recording the repository lock: {err:#}"));
+            Exit::Fatal
+        })
+    }
+
+    /// Warns about locks of this machine that nobody has refreshed for long: they block
+    /// maintenance until someone removes them.
+    ///
+    /// They are not removed here. This run knows neither that their holder cannot go on, which
+    /// may be the original of a copied machine, nor that its last requests are over.
+    fn report_abandoned_locks(&mut self, hostname: &str, others: &[(LockId, LockFile)]) {
+        for (id, lock) in others.iter().filter(|(_, lock)| lock.hostname == hostname) {
+            let age = self.started.duration_since(lock.time.timestamp());
+            if age.unsigned_abs() > repo_lock::STALE {
+                self.diagnostics.warn(format!(
+                    "the repository still has a lock of {lock}, which seems to have ended without removing it. Restic refuses to check or prune until it is removed; see \"Restic reports a repository lock\" in the maintenance guide. Lock {}",
+                    id.to_hex().as_str()
+                ));
+            }
+        }
+    }
+
+    /// A wait for the repository lock. It takes half of what is left of `max-runtime` at most,
+    /// so that a server that is gone leaves time to release the VSS snapshot set.
+    fn lock_wait(&self) -> Deadline {
+        let now = Instant::now();
+        let half = self.deadline.saturating_duration_since(now) / 2;
+        Deadline::after(now, LOCK_TIMEOUT.min(half))
+    }
+
+    /// Asks, after the worker's last write, whether the repository was locked all along.
+    fn confirm_lock(&mut self) {
+        let Some(keeper) = &self.lock else {
+            return;
+        };
+        let by = self.lock_wait();
+        let Err(why) = keeper.confirm(by) else {
+            self.lock_unproven = false;
+            return;
+        };
+        let snapshot = if self.commit == Commit::Committed {
+            "the snapshot may lack data and does not count as complete"
+        } else {
+            "a snapshot of this run would not count as complete"
+        };
+        self.diagnostics.error(format!(
+            "the repository may not have been locked during the whole backup: {why}. If restic pruned it meanwhile, {snapshot}, and the index can name data that is gone. Check the repository before the next maintenance"
+        ));
+    }
+
+    /// Has the repository lock removed, unless the worker may still write. Only a closing
+    /// console does not wait for it: the status comes first then.
+    fn release_lock(&mut self) {
+        let Some(keeper) = self.lock.take() else {
+            return;
+        };
+        if matches!(self.worker, Worker::Unconfirmed) {
+            self.cleanup = self.cleanup.max(Cleanup::Warnings);
+            self.diagnostics.warn(
+                "the repository lock is left in place, since the worker may still write. Restic refuses to check or prune until it is removed".into(),
+            );
+            return;
+        }
+        keeper.release();
+        if interrupt::close_deadline().is_some() {
+            self.lock = Some(keeper);
+            return;
+        }
+        let by = self.lock_wait();
+        let problems = keeper.released(by).unwrap_or_else(|| {
+            *self.step_lost = true;
+            vec!["removing it is not over and was not waited for".into()]
+        });
+        for problem in &problems {
+            self.cleanup = self.cleanup.max(Cleanup::Warnings);
+            self.diagnostics.warn(format!(
+                "the repository lock may be left behind, and restic then refuses to check or prune until it is removed: {problem}"
+            ));
+        }
     }
 
     fn interrupted(&mut self) -> Exit {
@@ -1955,7 +2141,13 @@ impl Run<'_> {
         let (handoff_tx, handoff) = mpsc::channel();
         let mut pending = Some((job, handoff_tx));
         let mut job_withheld = true;
+        let lock_lost = self.lock.as_ref().map(|keeper| keeper.watch(&output));
+        let lock_lost = || lock_lost.as_ref().is_some_and(|lost| lost());
         let outcome = child.supervise(stop_at, &reap, Some(&output), OnInterrupt::Stop, || {
+            // Before the job is handed over, too: the hooks may have run for hours.
+            if lock_lost() {
+                return Err(io::Error::other(LOCK_LOST));
+            }
             if let Some(((stdin, encoded, accept_report), tx)) =
                 take_worker_job(&mut pending, &greeting, crate::worker::greeting(), stop_at)?
             {
@@ -2009,6 +2201,10 @@ impl Run<'_> {
                 match reason {
                     ChildStop::Deadline(_) => stop = Some(Stop::Deadline),
                     ChildStop::Interrupt => stop = Some(Stop::Interrupt),
+                    ChildStop::WaitFailed(_) if lock_lost() => {
+                        stop = Some(Stop::LockLost);
+                        self.diagnostics.error(LOCK_LOST.into());
+                    }
                     ChildStop::WaitFailed(e) => {
                         self.diagnostics.error(format!("waiting for worker: {e}"));
                     }
@@ -2098,6 +2294,12 @@ impl Run<'_> {
             self.diagnostics
                 .warn("the worker was still starting when it was given up".into());
         }
+        // Nothing was written without a job, and a worker that may live can still write.
+        if job_withheld {
+            self.lock_unproven = false;
+        } else if matches!(self.worker, Worker::Gone(_)) {
+            self.confirm_lock();
+        }
         let (notes, last) = std::mem::take(&mut self.worker_notes);
         self.diagnostics.worker_notes(notes);
         if started && !last {
@@ -2137,6 +2339,8 @@ impl Run<'_> {
                 Exit::Timeout
             }
             Ending::Stopped(Stop::Interrupt) => self.interrupted(),
+            Ending::Stopped(Stop::LockLost) if commit == Commit::Committed => Exit::Partial,
+            Ending::Stopped(Stop::LockLost) => Exit::Fatal,
             // The worker's message was recorded when it arrived.
             Ending::Failed(exit) => exit,
             Ending::NoReport(exit) => {
@@ -2168,7 +2372,8 @@ impl Run<'_> {
                 hodd_repo::UNREPAIRED_TREES_TAG
             ));
         }
-        let mut partial = self.manifest_failed || summary.error_count > 0 || unrepaired > 0;
+        let mut partial =
+            self.manifest_failed || summary.error_count > 0 || unrepaired > 0 || self.lock_unproven;
         if self.args.dry_run {
             return if partial { Exit::Partial } else { Exit::Ok };
         }
@@ -2241,6 +2446,8 @@ impl Run<'_> {
     /// contract is in the `hooks` module doc).
     fn finish(mut self, exit: Exit) -> Exit {
         let unrecorded = self.record_outcome();
+        // After the outcome is on disk, which says whether the lock was confirmed.
+        self.release_lock();
         let result = exit.outcome().hook_result();
         if exit == Exit::Ok && self.commit == Commit::Committed {
             _ = self.run_hooks(HookWhen::AfterSuccess, result, None);
@@ -2267,6 +2474,7 @@ impl Run<'_> {
         );
         e.snapshot_id.clone_from(&self.snapshot_id);
         e.quality = self.quality;
+        e.unproven = self.lock_unproven && self.commit != Commit::Not;
         let appended = self.journal.append(&e);
         if let Some(slot) = self.entries.iter_mut().find(|x| x.run_id == self.run_id) {
             *slot = e.clone();
@@ -2431,6 +2639,16 @@ impl Run<'_> {
                 }
                 Err(err) => {
                     log::error!("serializing status for the event log: {err}");
+                }
+            }
+        }
+        if let Some(keeper) = self.lock.take() {
+            // The console is closing. Whatever is left of its grace may go into this.
+            match keeper.released(Deadline::after(Instant::now(), LOCK_TIMEOUT)) {
+                Some(problems) if problems.is_empty() => {}
+                _ => {
+                    *self.step_lost = true;
+                    log::warn!("the repository lock may be left behind");
                 }
             }
         }

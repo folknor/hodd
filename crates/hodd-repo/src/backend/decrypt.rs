@@ -790,6 +790,17 @@ impl<C: CryptoKey> DecryptBackend<C> {
         Ok(data_encrypted)
     }
 
+    /// Encodes `data` as a repository file of type `tpe` and gives it its id, without
+    /// writing it.
+    pub(crate) fn prepare_file(&self, tpe: FileType, data: &[u8]) -> RusticResult<(Id, Vec<u8>)> {
+        let data_encrypted = self.encrypt_file(data)?;
+
+        let id = hash(&data_encrypted);
+        check_at_most(tpe, &id, data_encrypted.len() as u64, tpe.max_stored())?;
+        self.verify_file(&data_encrypted, data)?;
+        Ok((id, data_encrypted))
+    }
+
     fn verify_file(&self, data_encrypted: &[u8], data: &[u8]) -> RusticResult<()> {
         if self.extra_verify {
             let check_data = decrypt_file(&self.key, data_encrypted).map_err(|mut err| {
@@ -891,12 +902,7 @@ impl<C: CryptoKey> DecryptWriteBackend for DecryptBackend<C> {
     ///
     /// The id of the data.
     fn hash_write_full(&self, tpe: FileType, data: &[u8]) -> RusticResult<Id> {
-        let data_encrypted = self.encrypt_file(data)?;
-
-        let id = hash(&data_encrypted);
-        check_at_most(tpe, &id, data_encrypted.len() as u64, tpe.max_stored())?;
-        self.verify_file(&data_encrypted, data)?;
-
+        let (id, data_encrypted) = self.prepare_file(tpe, data)?;
         self.write_bytes(tpe.into(), &id, data_encrypted.into())?;
         Ok(id)
     }

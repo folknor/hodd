@@ -15,7 +15,7 @@ pub trait Open {
 }
 
 /// Open Status: This repository is open, i.e. the password has been checked and the decryption key is available.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct OpenStatus {
     /// The [`DecryptBackend`]
     pub(super) dbe: DecryptBackend<Key>,

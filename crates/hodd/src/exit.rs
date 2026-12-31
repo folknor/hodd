@@ -3,7 +3,7 @@
 //! The process exit codes: one table, declared once in [`exits!`], from which the enum,
 //! [`Exit::ALL`], each code and each machine name come. Codes follow restic where restic
 //! defines one (0, 1, 3, 10, 11, 12, 130); restic's 11 is a repository lock, hodd's is its
-//! local run lock. Clap exits with code 2 for invalid command-line arguments before
+//! local run lock, and 24 is the repository's. Clap exits with code 2 for invalid command-line arguments before
 //! dispatch reaches this enum.
 //!
 //! The README's exit-code table is the operator contract and a test holds its code and
@@ -76,6 +76,8 @@ exits! {
     /// judge the window could not be determined. Checked after the run lock, so a held
     /// lock still exits 11; publishes no status, event or hook result.
     MaintenanceWindow = 23, "maintenance_window", Failed;
+    /// Another process holds an exclusive lock in the repository, or left one behind.
+    RepositoryLocked = 24, "repository_locked", Failed;
     /// `status --max-age`: the status file is readable but records no complete backup, or
     /// its last one is older than the limit.
     Stale = 30, "stale", Failed;

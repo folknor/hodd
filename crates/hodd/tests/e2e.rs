@@ -1120,7 +1120,8 @@ fn unrecorded_outcome_keeps_the_exit_and_is_reconciled() -> Result<()> {
     e.backup()?;
     let entry = last(&e)?;
     assert_eq!(entry["state"], "committed", "{entry}");
-    assert_eq!(entry["quality"], "complete", "{entry}");
+    // Only the run knew that its repository lock had held.
+    assert_eq!(entry["quality"], "partial", "{entry}");
     assert_eq!(entry["reconciled"], true, "{entry}");
     assert_eq!(entry["snapshot_id"], status["snapshot_id"], "{entry}");
     Ok(())

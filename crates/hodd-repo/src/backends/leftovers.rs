@@ -13,7 +13,7 @@ use std::{
 use crate::{
     FileType,
     backend::{
-        DIRECTORY_FILE_TYPES, LOCKS_DIRNAME, TEMP_INFIX,
+        DIRECTORY_FILE_TYPES, TEMP_INFIX,
         layout::{RepoLayout, is_shard_name},
     },
     durable::is_temp_name,
@@ -132,7 +132,6 @@ pub(super) fn scan(root: &Path, min_age: Duration) -> Leftovers {
             }
         }
     }
-    found.scan_dir(&root.join(LOCKS_DIRNAME), None, now, min_age);
     found
 }
 
@@ -151,7 +150,7 @@ mod tests {
         let root = tmp.path();
         let shard = RepoLayout::shard_dir(&RepoLayout::Local.type_dir(root, FileType::Pack), 0xaa);
         let index = RepoLayout::Local.type_dir(root, FileType::Index);
-        let locks = root.join(LOCKS_DIRNAME);
+        let locks = RepoLayout::Local.type_dir(root, FileType::Lock);
         for dir in [&shard, &index, &locks] {
             fs::create_dir_all(dir)?;
         }

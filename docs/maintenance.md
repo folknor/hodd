@@ -11,14 +11,22 @@ directory, and the repository password in a file.
 
 Stop rest-server and suspend any other access to that repository for the entire
 run, including previews. Wait for all in-flight backups to exit and prevent new
-backup starts until maintenance finishes. A hodd backup that survives the
-outage can hold an index from before prune and resume with missing data. Clients
+backup starts until maintenance finishes. Clients
 using rest-server will lose access to all repositories it serves until the
 server restarts. Schedule the service outside backup and restore windows.
 
-A suspended or unreachable client counts as an in-flight backup. The NAS cannot
-see it, and `no-start-after` does not stop it from resuming. If you cannot
-confirm that every backup process has exited, do not use `--apply`.
+Two things keep prune from deleting data that a backup still relies on, and you need both:
+
+- Each backup holds a restic lock in the repository. Every restic command that maintenance
+  runs refuses to start beside it. That covers a client that is suspended or cut off: its
+  lock stays, and it could resume after the window with an index from before the prune.
+- Stopping the server ends uploads that it had already received from a client that has since
+  died or released its lock.
+
+So a lock that blocks maintenance is a reason to look for its holder, not to remove it
+([how](#restic-reports-a-repository-lock)). Versions of hodd from before the lock take none. If one of them
+backs up to the repository, a suspended or unreachable client counts as an in-flight backup that
+nothing shows. Then do not use `--apply` unless you can confirm that every backup process has exited.
 
 Keep upload verification enabled. In rest-server 0.15.0 two uploads can both
 pass the existence check before either renames its file into place. Even with
@@ -324,14 +332,42 @@ reviewing a preview.
 
 ### Restic reports a repository lock
 
-A power loss or forced termination can leave a lock that blocks every later
-check. Inspect the lock with `restic -r /path/to/working-copy list locks` and
-`restic -r /path/to/working-copy --no-lock cat lock ID`. Check the hostname, user and PID
-against the processes and service logs on the owning host. Confirm that the
-process has exited and all clients are idle, including suspended hosts.
-If the holder cannot be accounted for, keep maintenance suspended. Once
-confirmed, run `restic -r /path/to/working-copy unlock` to remove stale locks
-and repeat the check.
+A backup that is still running holds a lock, and a power loss, a forced termination or a server
+that was unreachable at the end can leave one behind. A shared lock (`"exclusive": false`) blocks every
+later check, and an exclusive one, which restic's own commands take, also blocks backups (hodd
+exits 24).
+
+Before you look at the locks, stop rest-server and the maintenance timer, and leave them stopped
+until the end. Otherwise a backup can add its lock after you looked, and you would remove it unseen. Stopping
+the server also ends whatever it had still received from a process that is gone. Then list
+the locks in the repository that maintenance or the backup refused:
+
+```sh
+restic -r /srv/restic/repo --no-lock list locks
+restic -r /srv/restic/repo --no-lock cat lock ID
+```
+
+The lock of a hodd backup has the user name `hodd-run=` followed by the run ID, which is also the
+name of the run's log directory on that host. `hostname` is the machine's own name, not the
+`host` setting, and `pid` the process.
+
+The age of a lock proves nothing. A host that was suspended or a virtual machine that was paused during a
+backup goes on when it wakes. If its lock is gone and a prune has run, it adds an index and a snapshot
+that name deleted data. Hodd notices that afterwards and reports the backup as partial, but the
+repository is then damaged. So before you remove a lock:
+
+1. Find the host and make sure that this process is gone and cannot come back: it has exited,
+   or the machine has been restarted since. Think of paused, saved and copied virtual machines, whose copies
+   can hold the same backup in progress. For an exclusive lock, do the same with the restic process.
+2. If you cannot account for the holder, leave the lock and keep maintenance suspended.
+3. Do this for every lock in the list, since the next command can remove any of them.
+4. Run `restic -r /srv/restic/repo unlock`. It removes locks that were not refreshed for 30 minutes,
+   and those of processes that are gone if the lock is from this machine. It does not check
+   that a holder elsewhere is gone. Locks that restic cannot read
+   need `unlock --remove-all`, and then no other lock may be in use.
+5. Run a preview, and start the server again.
+
+Do not run `restic unlock` from a timer or a script.
 
 ### A known password stops working
 
@@ -521,7 +557,8 @@ to 30 minutes, as described below.
 
 `no-start-after` only keeps backups from starting in the window. It does not know how
 long maintenance takes. If maintenance outlasts the window, backups start while
-rest-server is stopped, and they fail.
+rest-server is stopped, and they fail. The other way round, a backup that is still running at the
+start of the window makes maintenance fail at its first check, because of its lock.
 
 The unit therefore has a time limit, `TimeoutStartSec`. It applies to each command, not
 to the whole run. The sample allows 2 hours 30 minutes for one repository, or 30 minutes
@@ -568,7 +605,7 @@ Convert the NAS timer window to each backup host's system time zone for
 
 To apply maintenance on the timer, first arrange for all backup clients to
 finish prior runs and bar new starts for the whole window. The timer does not
-check this, and a suspended client can resume after the window. After reviewing the
+check this. A backup that is not finished holds its lock, and maintenance then fails. After reviewing the
 preview, append `--apply` to each desired `ExecStart` in the installed service
 and drop-in. Commands without it continue to preview. Each can have its own
 retention and verification options.

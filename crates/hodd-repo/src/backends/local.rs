@@ -394,6 +394,10 @@ impl WriteBackend for LocalBackend {
         })?;
 
         for tpe in crate::backend::DIRECTORY_FILE_TYPES {
+            // The first lock creates its directory, here and in restic.
+            if tpe == FileType::Lock {
+                continue;
+            }
             ensure_type_dir(&RepoLayout::Local.type_dir(&self.path, tpe))?;
         }
 

@@ -104,9 +104,6 @@ Open laterals:
   forbid. Settle that before comparing two commits with it.
 ## Later
 
-- M4: lock files in hodd-repo, so restic's prune sees hodd backups. Until then prune
-  only runs in the maintenance window with rest-server stopped. `no-start-after` exists
-  only to keep hodd out of that window; with M4 it can go.
 - SQL through VSS component mode, as the built-in alternative to `hooks/sql-backup.ps1`:
   a component-mode backup of SQL Server's writer, the way Windows Server Backup does it.
   Large, Windows-only, and restoring it needs VSS restore support. Not chosen: the hook
@@ -121,7 +118,8 @@ Open laterals:
     times among the Windows metadata.
   - `check`: medium; index against packs, optionally reading and decrypting all data.
   - `forget` and `prune`: large and dangerous; rewriting packs and indexes while other
-    clients may write. Needs M4's locks first, and a bug destroys backups. Leave to
+    clients may write. Needs exclusive repository locks (a
+    backup takes a shared one), and a bug destroys backups. Leave to
     restic until then.
   Whatever hodd covers, stock restic stays the disaster-recovery path: an independent
   implementation reading the repository is the proof the backups are good.

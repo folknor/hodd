@@ -310,7 +310,7 @@ The scheduled task's last result is hodd's exit code. Invalid command-line argum
 |---|---|---|
 | 0 | `ok` | Complete backup, or a successful command; `status --max-age`: recorded success within the age limit |
 | 1 | `fatal` | Failed, nothing committed (or `commit` is `unknown`); any command error |
-| 3 | `partial` | Source errors, unrepaired trees, a failed required manifest hook or failed artifact checks; or the worker ended after the commit without its result (`quality` in status is then null) |
+| 3 | `partial` | Source errors, unrepaired trees, a failed required manifest hook or failed artifact checks; the repository lock was lost, or could not be confirmed after the commit; or the worker ended after the commit without its result (`quality` in status is then null) |
 | 10 | `repository_missing` | The repository config is missing (its HEAD ended in HTTP 404, or a local repository has no `config`) |
 | 11 | `locked` | Another hodd run holds this state directory's run lock |
 | 12 | `wrong_password` | No key matches the password |
@@ -318,6 +318,7 @@ The scheduled task's last result is hodd's exit code. Invalid command-line argum
 | 21 | `hook_abort` | A hook with `on-failure = "abort"` failed |
 | 22 | `vss_failed` | Required VSS failed for `backup` or `image`, or `vss-test` could not use the set |
 | 23 | `maintenance_window` | The run could reach `no-start-after` within its allowance (reported by `check-config --task-time-limit`), or the system time zone could not be determined (checked after the run lock) |
+| 24 | `repository_locked` | Another process holds an exclusive lock in the repository, such as restic's `prune` or `check`, or left one behind. Nothing was backed up |
 | 30 | `stale` | `status --max-age`: no complete backup recorded, or the last one is too old |
 | 130 | `interrupted` | Ctrl-C, console close, SIGINT or SIGTERM |
 
@@ -343,7 +344,7 @@ that Windows leaves it.
 |---|---|---|
 | `ok` | 1000 | 0 |
 | `partial` | 1001 | 3 |
-| `failed` | 1002 | 1, 10, 12, 21, 22 |
+| `failed` | 1002 | 1, 10, 12, 21, 22, 24 |
 | `timeout` | 1003 | 20 |
 | `interrupted` | 1002 | 130 |
 
@@ -352,7 +353,7 @@ complete one, and the status and the event list the failure under `errors`. If a
 succeeds, it is only a warning. After a console close the second try comes after the status, so
 the failure stays under `errors` even if that try succeeds. Check the disk that holds the state directory. If the journal
 then still shows the run as unfinished, the next backup looks it up in the repository. It
-may record it as `partial`, as not committed if its snapshot was forgotten, or leave it
+records it as `partial`, as not committed if its snapshot was forgotten, or leaves it
 unresolved. If the journal stays unwritable, the next backup exits 1.
 
 Details of each run go to the configured status file (`status.json` by default) and, when
@@ -500,13 +501,26 @@ snapshot retention and pruning. Preview the policy before enabling the systemd t
 Keep the repository password and delete access on the NAS. The Windows clients can
 continue to use an append-only rest-server.
 
-A hodd backup does not take repository locks yet, so `restic forget --prune` must never run while a
-backup does. Prune only inside the maintenance window, with rest-server stopped, after
-confirming no backup is still running. With `no-start-after` configured, hodd refuses to
+A backup holds a shared restic lock in the repository from before it reads the snapshots until
+its last write. Restic's `check`, `forget` and `prune` refuse to run beside it, however old it
+is, and a backup refuses to start beside an exclusive lock (exit 24). A dry run takes no lock.
+After the last write, hodd checks that the lock was there all along. If it was removed, or that
+cannot be found out, the backup is `partial` even if everything was stored, since a prune may have
+deleted data it needs.
+
+A host that lost power during a backup leaves its lock behind. Hodd never removes a lock of another run.
+It warns about an old one of the same host, and maintenance fails until someone removes it.
+[Restic reports a repository lock](docs/maintenance.md#restic-reports-a-repository-lock) says what
+to make sure of first: removing the lock of a host that is only asleep can cost data.
+
+The lock does not replace the window. Prune only with rest-server stopped, which also ends uploads
+that the server had received from a client that is gone. A backup still running then makes maintenance fail, and
+loses its server. With `no-start-after` configured, hodd refuses to
 start when the allowance reported by `check-config --task-time-limit` would reach the
 window. The sample maintenance unit has a time limit to fit the window.
 Adjust both together. Set the window in each backup host's local time. Convert the NAS timer
-schedule for each host, including seasonal clock changes. Synchronous work in flight when `max-runtime` expires can outlast the allowance.
+schedule for each host, including seasonal clock changes. Work in flight when `max-runtime` expires
+can outlast the allowance.
 `restic check` verifies the repository.
 
 ## Upgrade
@@ -576,6 +590,11 @@ The first backup uploads every directory's metadata once more. Unchanged files a
 again, unless one of the cases above applies. Do not upgrade all servers in one night if the
 link is slow. `restic diff` across the upgrade can list nearly everything as changed.
 
+From this version on, a backup locks the repository, so the account hodd uses must be able to
+create and delete files under `locks/`. Rest-server allows both even with `--append-only`. Hosts not
+upgraded yet take no lock: until the last one is, confirm before maintenance that none of
+them still runs a backup.
+
 An upgrade keeps the state directory. The run journal in it, `runs.jsonl`, names a format
 version only if the format changed. A hodd that does not know that version refuses to back
 up, with exit 1, and leaves the journal and `status.json` as they are.
@@ -611,6 +630,10 @@ changed:
   the task's time limit. The same goes for the check of a hook's manifest, and for starting
   the worker or a hook: the start of a hook counts toward its `timeout`, so an always-after
   hook on a share that does not answer no longer keeps the status from being written.
+- Exit code 24 is new: the repository is locked exclusively. A backup that finds its own lock
+  gone is partial. If a host dies during a backup, a later run finds that backup partial at
+  most, even if its snapshot is there.
+- Maintenance can fail because a host left its lock behind. The next backups of that host warn about it.
 - `hodd snapshots` prints `errors=?` for snapshots that restic rewrote or made.
 - `hodd maintenance` reports its retention decisions on stderr. Restic's table is gone.
 

@@ -101,6 +101,12 @@ pub struct Entry {
     /// can then never get one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub snapshot_missing: bool,
+    /// The run locked the repository, and nothing shows that the lock was still there after its
+    /// last write. Until the run has confirmed that, a prune may have deleted data its snapshot
+    /// needs, so whoever looks the run up later finds it partial at most. Lines of builds that
+    /// took no lock lack this, and are judged by the snapshot alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unproven: bool,
 }
 
 impl Entry {
@@ -121,6 +127,7 @@ impl Entry {
             quality: None,
             reconciled: false,
             snapshot_missing: false,
+            unproven: false,
         }
     }
 

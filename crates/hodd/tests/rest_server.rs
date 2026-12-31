@@ -308,7 +308,8 @@ vss = "off"
     /// The snapshot POST lands on the server, its reply is lost and the server stays out of
     /// reach, so nothing tells the run whether the snapshot is there: it fails with
     /// `commit = unknown` (exit 1). The next run finds the run tag and reconciles it as
-    /// committed.
+    /// committed. It counts as partial, since the run could not find out either whether its
+    /// repository lock was still there after the upload.
     #[test]
     fn lost_snapshot_reply_is_reconciled() -> Result<()> {
         let setup = lossy_setup(true, "retry = \"off\"")?;
@@ -372,11 +373,9 @@ vss = "off"
         assert_eq!(rec["state"], "committed", "{rec}");
         assert_eq!(rec["reconciled"], true);
         assert_eq!(rec["snapshot_id"], stored.as_str());
-        assert_eq!(
-            s2["parent_id"],
-            stored.as_str(),
-            "the reconciled run is the parent"
-        );
+        assert_eq!(rec["quality"], "partial", "{rec}");
+        assert_eq!(s2["quality"], "complete", "{s2}");
+        assert!(s2["parent_id"].is_null(), "{s2}");
         assert_eq!(
             s2["unresolved_runs"]
                 .as_array()
@@ -384,7 +383,193 @@ vss = "off"
                 .len(),
             0
         );
-        restic(url, &d.join("pw"), &["check"]);
+        // The first run could not remove its lock. Its process is gone, so restic can.
+        let password = d.join("pw");
+        let err = Restic::new(url.as_str(), &password)?
+            .run(&["check"])
+            .expect_err("a check beside a lock");
+        assert!(err.to_string().contains(&run1), "{err}");
+        restic(url, &password, &["unlock"]);
+        restic(url, &password, &["check"]);
+        Ok(())
+    }
+
+    /// A repository on a rest-server, with a config whose before-snapshot hook runs `script`.
+    /// In it, `restic` stands for the pinned binary with that repository.
+    fn hooked_setup(d: &Path, script: &str) -> Result<(Server, Restic, PathBuf)> {
+        fs::create_dir_all(d.join("server"))?;
+        fs::create_dir_all(d.join("data"))?;
+        fs::create_dir_all(d.join("state"))?;
+        fs::write(d.join("data/a.txt"), b"alpha")?;
+        let password = d.join("pw");
+        fs::write(&password, b"secret\n")?;
+        let (server, url) = start_server(&d.join("server"))?;
+        init_pack_repository(&d.join("server/repo"), None)?;
+        let hook = d.join("hook.sh");
+        fs::write(
+            &hook,
+            format!(
+                "cd '{}' || exit 1\nrestic() {{ '{}' --no-cache --password-file pw -r '{url}' \"$@\"; }}\n{script}\n",
+                d.display(),
+                interop::restic()?.display(),
+            ),
+        )?;
+        let config = d.join("state/hodd.toml");
+        fs::write(
+            &config,
+            format!(
+                r#"
+version = 1
+
+[repository]
+url = "{url}"
+password-file = "{pw}"
+password-format = "plain"
+host = "interop"
+
+[backup]
+paths = ["{data}"]
+vss = "off"
+
+[[hook]]
+name = "restic"
+when = "before-snapshot"
+command = ["/bin/sh", "{hook}"]
+"#,
+                pw = password.display(),
+                data = d.join("data").display(),
+                hook = hook.display(),
+            ),
+        )?;
+        Ok((server, Restic::new(url.as_str(), &password)?, config))
+    }
+
+    fn status_in(d: &Path) -> Result<Value> {
+        Ok(serde_json::from_slice(&fs::read(
+            d.join("state/status.json"),
+        )?)?)
+    }
+
+    fn lock_files(d: &Path) -> Result<Vec<PathBuf>> {
+        let dir = d.join("server/repo/locks");
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        Ok(fs::read_dir(dir)?
+            .map(|entry| Ok(entry?.path()))
+            .collect::<io::Result<Vec<_>>>()?)
+    }
+
+    #[test]
+    fn restic_reads_the_lock_of_a_backup_and_stays_out() -> Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let d = dir.path();
+        let (_server, restic, config) = hooked_setup(
+            d,
+            "restic check > check.txt 2>&1\necho $? > code\n\
+             restic --no-lock list locks > ids\n\
+             restic --no-lock cat lock \"$(cat ids)\" > lock.json",
+        )?;
+        back_up_with_hodd(&config)?;
+        let status = status_in(d)?;
+        assert_eq!(status["quality"], "complete", "{status}");
+        assert_eq!(status["warnings"], serde_json::json!([]), "{status}");
+
+        let run = status["run_id"].as_str().context("run_id")?;
+        let refusal = fs::read_to_string(d.join("check.txt"))?;
+        assert_eq!(
+            fs::read_to_string(d.join("code"))?.trim(),
+            "11",
+            "{refusal}"
+        );
+        assert!(
+            refusal.contains("already locked") && refusal.contains(run),
+            "{refusal}"
+        );
+        let lock: Value = serde_json::from_slice(&fs::read(d.join("lock.json"))?)?;
+        let holder = lock["username"].as_str().context("username")?;
+        assert!(holder.ends_with(run), "{lock}");
+        assert_eq!(lock["exclusive"], false, "{lock}");
+
+        assert_eq!(lock_files(d)?, Vec::<PathBuf>::new());
+        restic.run(&["check"])?;
+        Ok(())
+    }
+
+    /// Whatever removed the lock, a prune may have run since.
+    #[test]
+    fn a_backup_whose_lock_was_removed_is_partial() -> Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let d = dir.path();
+        let (_server, restic, config) = hooked_setup(d, "restic unlock --remove-all")?;
+        let out = backup_command(&config).output()?;
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "{err}");
+        let status = status_in(d)?;
+        assert_eq!(status["commit"], "committed", "{status}");
+        assert_eq!(status["quality"], "partial", "{status}");
+        assert!(status["last_success"].is_null(), "{status}");
+        assert!(
+            status["errors"]
+                .to_string()
+                .contains("the lock was removed"),
+            "{status}"
+        );
+        assert_eq!(lock_files(d)?, Vec::<PathBuf>::new());
+
+        // The next one does not build on it.
+        fs::write(d.join("hook.sh"), "exit 0\n")?;
+        back_up_with_hodd(&config)?;
+        let status = status_in(d)?;
+        assert_eq!(status["quality"], "complete", "{status}");
+        assert!(status["parent_id"].is_null(), "{status}");
+        restic.run(&["check"])?;
+        Ok(())
+    }
+
+    #[allow(unsafe_code)]
+    #[test]
+    fn a_backup_does_not_start_beside_an_exclusive_lock() -> Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let d = dir.path();
+        let (_server, restic, config) = hooked_setup(d, "touch hook-ran")?;
+        let repo = d.join("server/repo");
+        let mut check = Command::new(interop::restic()?)
+            .env_clear()
+            .args(["--no-cache", "check", "--password-file"])
+            .arg(d.join("pw"))
+            .arg("-r")
+            .arg(&repo)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        // Restic waits 200 ms after it wrote its lock. Stopped then, it keeps the lock.
+        let started = Instant::now();
+        let is_lock = |path: &PathBuf| path.file_name().is_some_and(|name| name.len() == 64);
+        while !lock_files(d)?.iter().any(is_lock) {
+            assert!(check.try_wait()?.is_none(), "restic ended without a lock");
+            assert!(started.elapsed() < Duration::from_secs(60));
+            sleep(Duration::from_millis(1));
+        }
+        let pid = libc::pid_t::try_from(check.id())?;
+        // SAFETY: the child has not been waited for, so its id is still its own.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+        let out = backup_command(&config).output();
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+        let checked = check.wait()?;
+        let out = out?;
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(24), "{err}");
+        assert!(err.contains("locked exclusively"), "{err}");
+        assert!(checked.success(), "{checked}");
+        let status = status_in(d)?;
+        assert_eq!(status["exit_code"], 24, "{status}");
+        assert_eq!(status["commit"], "not", "{status}");
+        assert!(!d.join("hook-ran").exists());
+        assert_eq!(lock_files(d)?, Vec::<PathBuf>::new());
+        back_up_with_hodd(&config)?;
+        restic.run(&["check"])?;
         Ok(())
     }
 
@@ -1423,8 +1608,6 @@ vss = "off"
             &KeyOptions::default(),
             &options,
         )?;
-        // hodd does not publish restic locks. Stock restic uses this directory.
-        fs::create_dir_all(path.join("locks"))?;
         Ok(())
     }
 

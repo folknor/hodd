@@ -11,6 +11,7 @@ use serde::{Deserialize, Deserializer, Serialize, de, de::DeserializeOwned};
 pub(crate) mod configfile;
 pub(crate) mod indexfile;
 pub(crate) mod keyfile;
+pub(crate) mod lockfile;
 pub(crate) mod packfile;
 pub(crate) mod snapshotfile;
 
@@ -213,6 +214,7 @@ pub use {
         blob::tree::{AbsentPath, RejectedNode, StoredTree, Tree},
     },
     configfile::RepoConfig,
+    lockfile::{LockFile, LockId},
     snapshotfile::{SnapshotFile, SnapshotId, SnapshotSummary, StringList},
 };
 

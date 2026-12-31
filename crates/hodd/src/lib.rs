@@ -38,6 +38,7 @@ mod protocol;
 #[cfg(test)]
 mod readme_defaults;
 mod repo;
+mod repo_lock;
 mod rest;
 mod run_id;
 mod state;

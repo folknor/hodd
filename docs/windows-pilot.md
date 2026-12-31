@@ -39,7 +39,8 @@ throughout. Stop at each failed check. Run each block separately.
   [setup section](../README.md#set-up) shows. Give restic the same pair
   in `RESTIC_REST_USERNAME` and `RESTIC_REST_PASSWORD`, in this session
   only.
-  Keep prune and other writers away for the whole trial. Hodd takes no restic repository lock.
+  Keep prune and other writers away for the whole trial. A backup locks the repository, and
+  restic refuses to prune meanwhile, but do not rely on that here.
 - [ ] Confirm the selected data may be copied to that repository and
   agree how long to keep it. Store a unique repository password off
   the server. Keep any HTTP credentials separate from that password.

@@ -1,4 +1,5 @@
 pub(crate) mod credentials;
+pub(crate) mod lock;
 pub(crate) mod status;
 
 pub use status::*;
@@ -28,12 +29,15 @@ use crate::{
     error::{ErrorCode, ErrorKind, RusticResult},
     index::{GlobalIndex, ReadGlobalIndex},
     repofile::{
-        AbsentPath, ConfigFile, RepoConfig, SnapshotFile, StoredTree,
+        AbsentPath, ConfigFile, LockFile, LockId, RepoConfig, SnapshotFile, StoredTree,
         configfile::ConfigId,
         keyfile::{check_config_framing, find_key},
         snapshotfile::{SnapshotId, SnapshotListing},
     },
-    repository::credentials::Credentials,
+    repository::{
+        credentials::Credentials,
+        lock::{LockError, LockOwner, LockWaits, RepositoryLock},
+    },
 };
 
 /// A repository event that can be reported without changing the operation's outcome.
@@ -366,6 +370,33 @@ impl<S: Open> Repository<S> {
     #[must_use]
     pub fn master_key(&self) -> Key {
         self.dbe().key().clone()
+    }
+
+    /// Takes a shared restic lock, as a stock restic backup does. See [`RepositoryLock`].
+    ///
+    /// `be` must lead to this repository. The lock gets a backend of its own because it is
+    /// refreshed and released when a deadline of the other work may have passed, and because
+    /// the backend must send each upload once at most: it must not retry.
+    ///
+    /// # Errors
+    ///
+    /// * [`LockError::Exclusive`] if another process holds an exclusive lock, however old.
+    /// * [`LockError::Failed`] if the lock could not be written and seen in the listing, or if
+    ///   another lock could not be read. It may be an exclusive one.
+    pub fn lock(
+        &self,
+        be: Arc<dyn WriteBackend>,
+        owner: LockOwner,
+        waits: LockWaits,
+    ) -> Result<(RepositoryLock, Vec<(LockId, LockFile)>), LockError> {
+        let status = self.status.open_status();
+        let be = DecryptBackend::new(
+            be,
+            status.dbe.key().clone(),
+            &status.config,
+            status.dbe.read_warnings().clone(),
+        );
+        RepositoryLock::take(be, owner, waits)
     }
 
     /// Reads the snapshot with exactly this id.

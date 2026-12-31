@@ -479,22 +479,19 @@ impl AtomicFile {
 }
 
 /// Repository file types stored in directories instead of at the root.
-pub(crate) const DIRECTORY_FILE_TYPES: [FileType; 4] = [
+pub(crate) const DIRECTORY_FILE_TYPES: [FileType; 5] = [
     FileType::Key,
+    FileType::Lock,
     FileType::Snapshot,
     FileType::Index,
     FileType::Pack,
 ];
 
-/// Where restic keeps its locks. Hodd writes none, so they have no [`FileType`].
-pub(crate) const LOCKS_DIRNAME: &str = "locks";
-
 /// File types hodd uses in a restic-format repository.
 ///
-/// The backend publishes no restic repository locks. Schedule pruning outside all
-/// hodd runs: a live backup can reuse indexed blobs that concurrent pruning deletes,
-/// leaving its snapshot with missing data. Hodd's local run lock protects only its
-/// own state directory.
+/// Nothing in a backend looks at the locks. A caller that adds data to a repository others
+/// may prune holds one ([`Repository::lock`](crate::Repository::lock)): it can reuse
+/// indexed blobs that a concurrent prune deletes, which leaves its snapshot with missing data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileType {
     /// Config file
@@ -506,6 +503,9 @@ pub enum FileType {
     /// Keys
     #[serde(rename = "key")]
     Key,
+    /// Locks
+    #[serde(rename = "lock")]
+    Lock,
     /// Snapshots
     #[serde(rename = "snapshot")]
     Snapshot,
@@ -521,6 +521,7 @@ impl std::fmt::Display for FileType {
             Self::Config => "Config",
             Self::Index => "Index",
             Self::Key => "Key",
+            Self::Lock => "Lock",
             Self::Snapshot => "Snapshot",
             Self::Pack => "Pack",
         })
@@ -539,6 +540,7 @@ impl FileType {
             Self::Snapshot => "snapshots",
             Self::Index => "index",
             Self::Key => "keys",
+            Self::Lock => "locks",
             Self::Pack => "data",
         }
     }
@@ -550,7 +552,7 @@ impl FileType {
     ///
     /// - Config holds settings and no variable-sized collections.
     /// - A key file is a small JSON document (well under a KiB from restic or rustic);
-    ///   the margin covers other writers' extra fields.
+    ///   the margin covers other writers' extra fields. The same goes for a lock.
     /// - Index and snapshot files are read whole into memory, several at once during
     ///   enumeration. Restic 0.20.0 has no limit for either. Development commit
     ///   00b2f19c3 caps indexes at 128 MiB and keys, locks and config at 1 MiB,
@@ -564,7 +566,7 @@ impl FileType {
     pub const fn max_stored(self) -> u32 {
         match self {
             Self::Config => MIB_U32,
-            Self::Key => 64 * KIB_U32,
+            Self::Key | Self::Lock => 64 * KIB_U32,
             Self::Index | Self::Snapshot => 256 * MIB_U32,
             Self::Pack => u32::MAX,
         }
@@ -585,6 +587,8 @@ pub enum BackendFile {
     Index,
     /// Key file.
     Key,
+    /// Lock file.
+    Lock,
     /// Snapshot file.
     Snapshot,
     /// Pack classified by the blob being read or the pack being written.
@@ -601,6 +605,7 @@ impl BackendFile {
             Self::Config => FileType::Config,
             Self::Index => FileType::Index,
             Self::Key => FileType::Key,
+            Self::Lock => FileType::Lock,
             Self::Snapshot => FileType::Snapshot,
             Self::Pack(_) | Self::UnclassifiedPack => FileType::Pack,
         }
@@ -620,6 +625,7 @@ impl From<FileType> for BackendFile {
             FileType::Config => Self::Config,
             FileType::Index => Self::Index,
             FileType::Key => Self::Key,
+            FileType::Lock => Self::Lock,
             FileType::Snapshot => Self::Snapshot,
             FileType::Pack => Self::UnclassifiedPack,
         }

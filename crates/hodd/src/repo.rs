@@ -59,6 +59,15 @@ impl RepoTarget {
         self.backend_with_read_warnings(None, None)
     }
 
+    /// A backend that sends every request once, as [`Repository::lock`] needs it.
+    pub fn lock_backend(&self, budget: Budget) -> Result<Arc<dyn WriteBackend>> {
+        let target = match self {
+            Self::Rest(target) => Self::Rest(target.clone().for_lock()),
+            Self::Local(_) => self.clone(),
+        };
+        target.backend_with_read_warnings(None, Some(budget))
+    }
+
     fn backend_with_read_warnings(
         &self,
         read_warnings: Option<ReadWarningSink>,

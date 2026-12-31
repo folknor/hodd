@@ -108,6 +108,9 @@ pub use crate::{
     },
     repository::{
         IndexedIdsStatus, Open, OpenStatus, ReadWarningSink, Repository, RepositoryOptions,
-        RepositoryWarning, credentials::Credentials, log_read_warning,
+        RepositoryWarning,
+        credentials::Credentials,
+        lock::{LockError, LockOwner, LockWaits, RepositoryLock},
+        log_read_warning,
     },
 };

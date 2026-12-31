@@ -165,6 +165,15 @@ impl RestTarget {
         Ok(self)
     }
 
+    /// The target for a repository lock's requests: each is sent once, and none may take
+    /// longer than a lock's holder can wait.
+    pub fn for_lock(mut self) -> Self {
+        const TIMEOUT: Duration = Duration::from_secs(20);
+        self.options.retry = 0;
+        self.options.timeout = self.options.timeout.min(TIMEOUT);
+        self
+    }
+
     pub fn base(&self) -> &Url {
         &self.base
     }
