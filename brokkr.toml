@@ -8,6 +8,11 @@ if_exists = "scripts/source-identity.sh"
 
 [test]
 debug = true
+gate_profile = "gate"
+
+[test.profiles.gate]
+sweeps = ["default"]
+certifies = "complete"
 
 # Every feature of the workspace: brokkr has no "all", so a new feature must be added here.
 # nextest runs each test in its own process, many at a time.

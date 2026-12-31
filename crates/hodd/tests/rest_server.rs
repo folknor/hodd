@@ -1357,8 +1357,10 @@ vss = "off"
         }
 
         let target = d.join("restore");
-        restic.run(&["restore", &id, "--target", utf8_path(&target)?])?;
-        let restored = target.join(file.strip_prefix("/")?);
+        // Restoring the file's attributes does not require reproducing the owners above data.
+        let subtree = format!("{id}:{}", data.display());
+        restic.run(&["restore", &subtree, "--target", utf8_path(&target)?])?;
+        let restored = target.join("capable");
         assert!(xattr::get(&file, c"security.capability")?.is_some());
         assert!(
             xattr::get(&restored, c"security.capability")?.is_none(),
