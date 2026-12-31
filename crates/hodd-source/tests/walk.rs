@@ -241,10 +241,9 @@ fn notes() -> (Arc<Notes>, Arc<dyn NoteSink>) {
     (notes, sink)
 }
 
-/// Folds an error that is `Debug` but not `std::error::Error` into `anyhow`.
-fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> anyhow::Result<T> {
-    result.map_err(|e| anyhow::anyhow!("{e:?}"))
-}
+#[path = "support/result.rs"]
+mod result;
+use result::ok;
 
 fn fixture() -> anyhow::Result<hodd_test_fixture::TestDir> {
     let d = hodd_test_fixture::TestDir::new()?;

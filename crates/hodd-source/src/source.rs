@@ -980,6 +980,10 @@ impl<R: Resolver> Iterator for ShadowWalk<R> {
     }
 }
 
+#[cfg(all(test, unix))]
+#[path = "../tests/support/result.rs"]
+mod test_result;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1028,9 +1032,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> anyhow::Result<T> {
-        result.map_err(|e| anyhow::anyhow!("{e:?}"))
-    }
+    use super::test_result::ok;
 
     #[cfg(unix)]
     fn next_entry<T, E: std::fmt::Debug>(item: Option<Result<T, E>>) -> anyhow::Result<T> {

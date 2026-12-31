@@ -229,9 +229,7 @@ impl BackupDiagnostics for IgnoreDiagnostics {
     fn parent_tree_undecodable(&self, _: &Path, _: TreeId, _: &str) {}
 }
 
-/// The rules themselves have unit tests. This proves them on the plan that restic gives.
-#[test]
-fn maintenance_never_lets_partial_snapshots_displace_complete_ones() -> Result<()> {
+fn check_partial_retention(options: &[&str], kept: &[usize]) -> Result<()> {
     let dir = TestDir::new()?;
     let repo = dir.path().join("repo");
     let password = dir.path().join("password");
@@ -272,21 +270,22 @@ fn maintenance_never_lets_partial_snapshots_displace_complete_ones() -> Result<(
         )?;
         ids.push(saved.id.to_hex().as_str().to_owned());
     }
-    let expect = |kept: &[usize]| -> Result<()> {
-        let mut kept: Vec<String> = kept.iter().map(|&i| ids[i].clone()).collect();
-        kept.sort_unstable();
-        assert_eq!(snapshot_ids(&restic)?, kept);
-        Ok(())
-    };
-
-    // January and March 2025 ended partial and keep their last complete backup as well.
-    let months = &["--keep-monthly", "3", "--apply"];
-    let _ = require_success(maintain(&repo, &password, months)?)?;
-    expect(&[1, 2, 3, 5, 6])?;
-    // Without the months, only the last complete backup of all stays beside the newest.
-    let _ = require_success(maintain(&repo, &password, &["--apply"])?)?;
-    expect(&[3, 6])?;
+    let _ = require_success(maintain(&repo, &password, options)?)?;
+    let mut expected: Vec<String> = kept.iter().map(|&i| ids[i].clone()).collect();
+    expected.sort_unstable();
+    assert_eq!(snapshot_ids(&restic)?, expected);
     Ok(())
+}
+
+#[test]
+fn maintenance_keeps_the_last_complete_backup_of_each_month() -> Result<()> {
+    // January and March 2025 ended partial and keep their last complete backup as well.
+    check_partial_retention(&["--keep-monthly", "3", "--apply"], &[1, 2, 3, 5, 6])
+}
+
+#[test]
+fn maintenance_never_lets_partial_snapshots_displace_complete_ones() -> Result<()> {
+    check_partial_retention(&["--apply"], &[3, 6])
 }
 
 #[test]
