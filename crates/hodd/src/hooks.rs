@@ -43,6 +43,7 @@ use crate::protocol::{ARTIFACT_BUDGET, Artifact, MAX_MANIFEST_ARTIFACTS};
 use crate::run_id::RunId;
 use crate::state::RunDir;
 use crate::status::HookStatus;
+use crate::step;
 use crate::worker::seams;
 
 /// How long a killed hook is waited for. Already a parameter of the wait: `run` hands it
@@ -221,10 +222,12 @@ impl HookCommand {
 pub struct Outcome {
     pub status: HookStatus,
     pub artifacts: Vec<Artifact>,
-    /// The run bound that stopped the hook, or left it no time to start; `None` when the
-    /// hook ended on its own, failed otherwise, or hit its own `timeout`. Separate from
-    /// how its reap went.
+    /// The run bound that stopped the hook or the check of its manifest, or left it no time to
+    /// start; `None` when the hook ended on its own, failed otherwise, or hit its own
+    /// `timeout`. Separate from how its reap went.
     pub cut_by_run: Option<Cutoff>,
+    /// The check of the manifest was given up and may still run ([`step::Lost::running`]).
+    pub check_running: bool,
 }
 
 /// The run's bounds on one hook: it is stopped by `by` (the run bound of its phase), and
@@ -408,6 +411,7 @@ pub fn run(
     // Set once the output file exists, so status never names a log that was not made.
     let mut log: Option<String> = None;
     let mut cut_by_run = None;
+    let mut check_running = false;
     let no_time = |cutoff: Cutoff, cut_by_run: &mut Option<Cutoff>| {
         if cutoff != Cutoff::Own {
             *cut_by_run = Some(cutoff);
@@ -517,11 +521,26 @@ pub fn run(
         if !status.success() {
             bail!("exited with {status}");
         }
-        match &manifest {
-            Some((m, roots)) => read_manifest(m, run_id, roots)
-                .with_context(|| format!("checking manifest {}", m.display())),
-            None => Ok(Vec::new()),
-        }
+        let Some((path, roots)) = manifest else {
+            return Ok(Vec::new());
+        };
+        // A step, since the check looks the artifacts up below the roots. The hook is over, so
+        // its own timeout no longer counts. Only a phase that an interrupt stops has manifests.
+        let what = format!("checking manifest {}", path.display());
+        let (run_id, roots) = (run_id.to_string(), roots.clone());
+        step::wait_for(limits.by, move || read_manifest(&path, &run_id, &roots))
+            .unwrap_or_else(|lost| {
+                check_running = lost.running;
+                Err(match lost.why {
+                    step::Why::Interrupt => anyhow!("interrupted"),
+                    step::Why::Cutoff(cutoff) => {
+                        cut_by_run = Some(cutoff);
+                        anyhow!("not finished by {cutoff}")
+                    }
+                    step::Why::Failed(e) => anyhow!(e),
+                })
+            })
+            .context(what)
     })();
     let secs = start.elapsed().as_secs();
     Some(match r {
@@ -536,6 +555,7 @@ pub fn run(
             },
             artifacts,
             cut_by_run,
+            check_running,
         },
         // Not logged here: the caller logs it at the severity the phase and policy give.
         // The run id and log path are fields of the report, not part of this text.
@@ -549,6 +569,7 @@ pub fn run(
             },
             artifacts: Vec::new(),
             cut_by_run,
+            check_running,
         },
     })
 }

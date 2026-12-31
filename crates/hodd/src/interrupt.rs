@@ -1,9 +1,10 @@
 //! Ctrl-C / console close / SIGINT / SIGTERM for the supervisor. The handler sets a flag
 //! and wakes the supervisor's waits. The supervisor checks the flag between other steps,
-//! stops waiting for the repository, stops the worker like on the deadline, releases VSS
-//! and writes status. An interrupt that stops the backup
-//! yields exit 130. During release or after hooks it preserves the recorded exit. It
-//! starts no further before-snapshot or after-success hook and stops a running one;
+//! stops waiting for the backup paths, the password files and the repository (`step`), stops
+//! the worker like on the deadline, releases VSS and writes status. An interrupt that stops
+//! the backup yields exit 130. During release or after hooks it preserves the recorded exit. It
+//! starts no further before-snapshot or after-success hook, unless one is just being
+//! started, and stops a running one;
 //! `always-after` hooks still run, bounded by `max-runtime` and any console close
 //! (`hooks::runs_on_interrupt`). A repeated Ctrl-C, Ctrl-Break, SIGINT or
 //! SIGTERM is a hard stop: the process ends without cleanup, with 130, and whatever is not

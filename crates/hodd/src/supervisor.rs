@@ -40,6 +40,7 @@ use crate::run_id::RunId;
 use crate::state::StateDir;
 use crate::status::limits::{MESSAGE_BYTES, bounded, shorten};
 use crate::status::{self, Cleanup, Commit, LastSuccess, Status, Vss, VssRelease, WriterStatus};
+use crate::step::{self, NotifyOnDrop};
 use crate::vss::{self, Finish, Finished, Release, ShadowSet, Start};
 
 use diagnostics::{Diagnostics, RepositoryWarnings};
@@ -188,7 +189,7 @@ pub struct Args {
 /// minute: the reap of one hook (hooks run one after another, and those left once
 /// `max-runtime` has passed fail before their start, however many are configured), the
 /// status lock and the log flushes. The rest is synchronous work that cannot be cut and so
-/// has no bound to add up: COM calls, reading the roots, and journal and status publication.
+/// has no bound to add up: COM calls, starting a process, and journal and status publication.
 pub fn task_time_limit_minutes(max_runtime: Duration) -> u64 {
     const BACKSTOP_MARGIN_MINUTES: u64 = 30;
     max_runtime.as_secs().div_ceil(60) + BACKSTOP_MARGIN_MINUTES
@@ -249,7 +250,8 @@ struct Run<'a> {
     writer_findings: Vec<String>,
     /// Whether a worker process may still read through the snapshot set.
     worker: Worker,
-    /// A repository step gave no result, so its thread may still run when the process ends.
+    /// A step before the worker gave no result ([`step::Lost::running`]), so its thread may
+    /// still run when the process ends.
     step_lost: &'a mut bool,
 }
 
@@ -465,17 +467,7 @@ fn start_relay(stderr: Option<impl io::Read + Send + 'static>) -> Result<Relay, 
     Ok(Relay { live, done })
 }
 
-/// Wakes the supervisor when dropped, so also when the thread that holds it panics. What
-/// the thread sends through must be dropped before it.
-struct NotifyOnDrop(Arc<Wake>);
-
-impl Drop for NotifyOnDrop {
-    fn drop(&mut self) {
-        self.0.notify();
-    }
-}
-
-/// What the repository steps before the worker share.
+/// What the steps before the worker share.
 struct Preflight {
     budget: crate::rest::Budget,
     /// Collected in place rather than queued: the run takes the batch only once a step is
@@ -499,57 +491,6 @@ impl Preflight {
                 .unwrap_or_else(PoisonError::into_inner)
                 .record(warning);
         })
-    }
-}
-
-/// Why [`wait_for_step`] returned without the step's result.
-#[derive(Debug)]
-enum StepEnd {
-    /// An interrupt or the deadline came first. The step may still be running.
-    GaveUp,
-    Failed(io::Error),
-}
-
-/// Runs `step` on a thread of its own and waits for its result until an interrupt or `by`.
-///
-/// Repository access blocks in ways nothing can cancel: name resolution, a connect to a
-/// server that is off, the system's certificate check, a share that does not answer, key
-/// derivation. So the wait is given up instead, and the thread is never joined: [`backup`]
-/// ends the process without it. A step may therefore only do what is harmless after the run
-/// moved on.
-fn wait_for_step<T: Send + 'static>(
-    by: Deadline,
-    step: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, StepEnd> {
-    let wake = Arc::new(Wake::new().map_err(StepEnd::Failed)?);
-    let (tx, rx) = mpsc::sync_channel(1);
-    let notify = NotifyOnDrop(Arc::clone(&wake));
-    thread::Builder::new()
-        .spawn(move || {
-            // Locals drop in reverse order: the sender first, then the wake.
-            let _notify = notify;
-            let tx = tx;
-            _ = tx.send(step());
-        })
-        .map_err(StepEnd::Failed)?;
-    loop {
-        // First, so a result that has arrived by now is not given up.
-        match rx.try_recv() {
-            Ok(result) => return Ok(result),
-            Err(mpsc::TryRecvError::Empty) => {}
-            Err(mpsc::TryRecvError::Disconnected) => {
-                return Err(StepEnd::Failed(io::Error::other(
-                    "its thread ended without a result",
-                )));
-            }
-        }
-        if interrupt::requested() {
-            return Err(StepEnd::GaveUp);
-        }
-        let Ok(left) = by.remaining(Instant::now()) else {
-            return Err(StepEnd::GaveUp);
-        };
-        crate::platform::wait_for_output(&wake, left).map_err(StepEnd::Failed)?;
     }
 }
 
@@ -609,8 +550,14 @@ pub fn backup(cfg: &Config, args: Args) -> Exit {
     let mut step_lost = false;
     let exit = backup_inner(cfg, args, &mut step_lost);
     if step_lost {
-        log::info!("a repository step gave no result: ending the process without its thread");
+        log::info!(
+            "a step before the worker gave no result: ending the process without its thread"
+        );
     }
+    // The run lock is released by now, on purpose. A thread stuck in a call that the system
+    // cannot cancel can keep the process from going away. If that kept the lock too, every
+    // later run would be refused with the old status left in place, instead of reporting that
+    // it got no answer either. The `step` module says why the thread may overlap the next run.
     // Before `take`: a closing console ends the process once it returns.
     log.flush();
     if step_lost {
@@ -644,7 +591,8 @@ fn refuse(cfg: &Config, exit: Exit, run_id: Option<&str>, reason: &str) -> Exit 
 /// and the wiring is tested end to end with the environment-selected fakes.
 /// A new decision follows the same rule.
 ///
-/// Sets `step_lost` if a repository step ended without its result ([`Run::step_lost`]).
+/// Sets `step_lost` if the thread of a step before the worker may still run
+/// ([`Run::step_lost`]).
 fn backup_inner(cfg: &Config, args: Args, step_lost: &mut bool) -> Exit {
     // A held lock or a maintenance-window refusal leaves the journal and last status
     // untouched. Admissions beyond this point need a synced started record.
@@ -1038,7 +986,7 @@ impl Run<'_> {
         Exit::Timeout
     }
 
-    /// After a repository step before the worker: exit 130 on Ctrl-C, exit 20 when the soft
+    /// Between the repository steps before the worker: exit 130 on Ctrl-C, exit 20 when the soft
     /// deadline passed or a request gave up for it. `error` (if any) is kept as a warning.
     fn preflight_stopped(
         &mut self,
@@ -1069,25 +1017,29 @@ impl Run<'_> {
         );
     }
 
-    /// Runs one repository step before the worker through [`wait_for_step`]. `Err` is the
-    /// run's exit: the step was given up, or lost. Otherwise the caller takes over the
+    /// Runs one step before the worker through [`step::wait_for`]. `Err` is the run's exit:
+    /// the step was not started, given up, or lost. Otherwise the caller takes over the
     /// warnings the step collected.
-    fn repository_step<T: Send + 'static>(
+    fn step<T: Send + 'static>(
         &mut self,
         preflight: &Preflight,
         name: &str,
         step: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, Exit> {
-        wait_for_step(self.soft_bound(), step).map_err(|end| {
-            preflight.budget.abandon();
-            // On a failure too: the wait can fail after the thread started.
-            *self.step_lost = true;
+        step::wait_for(self.soft_bound(), step).map_err(|lost| {
+            if lost.running {
+                preflight.budget.abandon();
+                *self.step_lost = true;
+                self.diagnostics
+                    .warn(format!("{name}: still running, not waited for"));
+            }
             self.absorb(preflight);
-            match end {
-                StepEnd::GaveUp => self
-                    .preflight_stopped(&preflight.budget, name, "still running, not waited for")
-                    .unwrap_or_else(|| self.deadline_before(name)),
-                StepEnd::Failed(err) => {
+            match lost.why {
+                step::Why::Interrupt => self.interrupted(),
+                // As everywhere, an interrupt seen by now goes before the deadline.
+                step::Why::Cutoff(_) if interrupt::requested() => self.interrupted(),
+                step::Why::Cutoff(_) => self.deadline_before(name),
+                step::Why::Failed(err) => {
                     self.diagnostics.error(format!("{name}: {err}"));
                     Exit::Fatal
                 }
@@ -1097,10 +1049,28 @@ impl Run<'_> {
 
     fn main(&mut self) -> Exit {
         let cfg = self.cfg;
+        // The waits before the worker end at the soft deadline or on an interrupt.
+        let preflight = Preflight::new(self.soft_deadline());
         // The same root validation `check-config` and `vss-test` run: canonical spelling,
         // then the aliases the lexical check at config time could not see. Incomplete
-        // identity checks stay visible as warnings even if no overlap could be proven.
-        let roots = match cfg.validated_roots(|warning| self.diagnostics.warn(warning)) {
+        // identity checks stay visible as warnings even if no overlap could be proven. They
+        // come once every root was looked at, so a check still blocked on one has none to lose.
+        let configured = cfg.roots.clone();
+        let checked = self.step(&preflight, "the check of the backup paths", move || {
+            let mut warnings = Vec::new();
+            let roots = ValidatedRoots::new(&configured, |warning| warnings.push(warning));
+            (roots, warnings)
+        });
+        let roots = match checked {
+            Ok((roots, warnings)) => {
+                for warning in warnings {
+                    self.diagnostics.warn(warning);
+                }
+                roots
+            }
+            Err(exit) => return exit,
+        };
+        let roots = match roots {
             Ok(roots) => roots,
             Err(e) => {
                 self.diagnostics.error(e.to_string());
@@ -1108,21 +1078,24 @@ impl Run<'_> {
             }
         };
         let roots = &roots;
+        let repository = cfg.repository.clone();
+        let unlocked = self.step(&preflight, "the read of the password files", move || {
+            repository.unlock()
+        });
         // The one target of the run: the probe, the open and the worker's job all use it.
-        let crate::config::Unlocked { target, password } = match cfg.repository.unlock() {
-            Ok(unlocked) => unlocked,
-            Err(e) => {
+        let crate::config::Unlocked { target, password } = match unlocked {
+            Ok(Ok(unlocked)) => unlocked,
+            Ok(Err(e)) => {
                 self.diagnostics.error(format!("{e:#}"));
                 return Exit::Fatal;
             }
+            Err(exit) => return exit,
         };
-        // Repository waits before the worker end at the soft deadline or on an interrupt.
-        let preflight = Preflight::new(self.soft_deadline());
         const PROBE: &str = "the repository probe";
         let probed = {
             let (target, sink, budget) =
                 (target.clone(), preflight.sink(), preflight.budget.clone());
-            self.repository_step(&preflight, PROBE, move || {
+            self.step(&preflight, PROBE, move || {
                 target.probe(Some(&sink), Some(&budget))
             })
         };
@@ -1147,7 +1120,7 @@ impl Run<'_> {
             let (target, sink, budget) =
                 (target.clone(), preflight.sink(), preflight.budget.clone());
             let cache = self.state.cache();
-            self.repository_step(&preflight, OPEN, move || {
+            self.step(&preflight, OPEN, move || {
                 crate::repo::open(
                     &target,
                     &hodd_repo::Credentials::password(&*password),
@@ -1176,19 +1149,27 @@ impl Run<'_> {
         self.absorb(&preflight);
         // Before the listing: nothing of another repository is read as this one's. A refusal
         // is decided already; a pending deadline must not hide its ids.
-        if let Err(refusal) = self.check_binding(repo.config().id.to_hex().as_str()) {
+        let id = repo.config().id.to_hex();
+        if let Some(refusal) = self.binding_refusal(id.as_str()) {
             self.diagnostics.error(refusal);
+            return Exit::Fatal;
+        }
+        // The rewrite or sync of the journal cannot be given up, so it is not begun late.
+        if let Some(exit) = self.preflight_stopped(&preflight.budget, "the journal binding", "") {
+            return exit;
+        }
+        if let Err(err) = self.settle_binding(id.as_str()) {
+            self.diagnostics.error(err);
             return Exit::Fatal;
         }
         // Taken before the listing, so a failed listing still runs without a parent.
         let master_key = repo.master_key();
         // Reuse the reconciliation listing for parent selection.
         const LISTING: &str = "the snapshot listing";
-        let listed =
-            match self.repository_step(&preflight, LISTING, move || repo.get_all_snapshots()) {
-                Ok(listed) => listed,
-                Err(exit) => return exit,
-            };
+        let listed = match self.step(&preflight, LISTING, move || repo.get_all_snapshots()) {
+            Ok(listed) => listed,
+            Err(exit) => return exit,
+        };
         self.absorb(&preflight);
         // Checked before the outcome: a listing cut short by the budget is not evidence.
         let cut = match &listed {
@@ -1305,7 +1286,7 @@ impl Run<'_> {
             verbosity: self.args.verbosity,
             run_id: self.run_id.clone(),
             repository: target,
-            // `check_binding` passed, so the journal names exactly this one.
+            // `settle_binding` passed, so the journal names exactly this one.
             repository_id: self.repositories.concat(),
             master_key: {
                 let mut bytes = zeroize::Zeroizing::new([0; hodd_repo::MASTER_KEY_LEN]);
@@ -1534,41 +1515,50 @@ impl Run<'_> {
         }
     }
 
-    /// The state directory serves the repository its journal is
-    /// bound to, and binds an unbound journal to the one just opened. Fails closed: a
+    /// Why the state directory cannot serve repository `id`, if it cannot. It serves the one
+    /// its journal is bound to, and an unbound journal any. Fails closed: a
     /// journal that could not be read, or that skipped a line and carries no binding,
-    /// may have lost another repository's binding, so it binds nothing.
-    fn check_binding(&mut self, id: &str) -> Result<(), String> {
-        let journal = self.journal.path().display().to_string();
+    /// may have lost another repository's binding, so it serves none.
+    fn binding_refusal(&self, id: &str) -> Option<String> {
+        let journal = self.journal.path().display();
         match self.repositories.as_slice() {
-            // A previous rewrite may be visible without being durable; confirm it before
-            // anything relies on it.
-            [bound] if bound == id => self.journal.confirm_binding().map_err(|err| {
-                self.journal_intact = false;
-                format!("confirming the journal's binding to repository {id}: {err:#}")
-            }),
-            [bound] => Err(format!(
+            [bound] if bound == id => None,
+            [bound] => Some(format!(
                 "journal {journal} belongs to repository {bound}, but the configured repository is {id}; give this repository its own state directory, or clear this one if the repository was deliberately re-created"
             )),
-            [] if !self.history_clean => Err(format!(
+            [] if !self.history_clean => Some(format!(
                 "journal {journal} could not be read in full and names no repository, so it may belong to another one; repair or clear it before backing up to repository {id}"
             )),
-            [] => match self.journal.bind(id) {
-                Ok(()) => {
-                    log::info!("state directory bound to repository {id}");
-                    self.repositories.push(id.to_string());
-                    Ok(())
-                }
-                Err(err) => {
-                    self.journal_intact = false;
-                    Err(format!("binding the journal to repository {id}: {err:#}"))
-                }
-            },
-            many => Err(format!(
+            [] => None,
+            many => Some(format!(
                 "journal {journal} names several repositories ({}); its history cannot be attributed, clear it",
                 many.join(", ")
             )),
         }
+    }
+
+    /// Binds an unbound journal to repository `id`, or confirms the binding it has, once
+    /// [`Self::binding_refusal`] found nothing against it.
+    ///
+    /// Not a [`step`], although an interrupt or a console close then waits for the disk of the
+    /// state directory: a rewrite left behind on a thread could replace the journal after this
+    /// run appended its outcome, and lose it.
+    fn settle_binding(&mut self, id: &str) -> Result<(), String> {
+        if self.repositories.is_empty() {
+            self.journal.bind(id).map_err(|err| {
+                self.journal_intact = false;
+                format!("binding the journal to repository {id}: {err:#}")
+            })?;
+            log::info!("state directory bound to repository {id}");
+            self.repositories.push(id.to_string());
+            return Ok(());
+        }
+        // A previous rewrite may be visible without being durable; confirm it before
+        // anything relies on it.
+        self.journal.confirm_binding().map_err(|err| {
+            self.journal_intact = false;
+            format!("confirming the journal's binding to repository {id}: {err:#}")
+        })
     }
 
     /// Every unresolved run ([`Entry::is_unresolved`]) is looked up, by the snapshot id it
@@ -1636,7 +1626,7 @@ impl Run<'_> {
     /// later run drops them, once a listing has settled those that need one.
     ///
     /// A failure is a warning if the journal is then confirmed durable all the same, and
-    /// otherwise ends the run, as it would have in [`Self::check_binding`].
+    /// otherwise ends the run, as it would have in [`Self::settle_binding`].
     fn compact_journal(&mut self, listed: Option<&BTreeSet<String>>) -> Result<(), String> {
         if !self.journal_intact || interrupt::requested() {
             return Ok(());
@@ -1789,6 +1779,7 @@ impl Run<'_> {
                 skipped(self);
                 continue;
             };
+            *self.step_lost |= o.check_running;
             // Admit the whole manifest or fail the hook under its configured policy.
             match o
                 .artifacts
@@ -2735,29 +2726,6 @@ mod tests {
             }
             Ok(())
         }
-    }
-
-    #[test]
-    fn a_step_is_waited_for_until_the_deadline_and_no_longer() {
-        let soon = |ms| Deadline::after(Instant::now(), Duration::from_millis(ms));
-        assert!(matches!(wait_for_step(soon(20_000), || 7), Ok(7)));
-
-        let (release, held) = mpsc::channel::<()>();
-        let started = Instant::now();
-        let given_up = wait_for_step(soon(50), move || held.recv().is_ok());
-        assert!(matches!(given_up, Err(StepEnd::GaveUp)));
-        assert!(started.elapsed() < Duration::from_secs(10));
-        drop(release);
-    }
-
-    /// A panic must wake the wait, not leave it to the deadline.
-    #[test]
-    fn a_step_that_panics_is_a_failure() {
-        let started = Instant::now();
-        let by = Deadline::after(started, Duration::from_secs(60));
-        let lost = wait_for_step(by, || -> u8 { panic!("test panic in a step") });
-        assert!(matches!(lost, Err(StepEnd::Failed(_))));
-        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     fn read_all(input: Vec<u8>, capacity: usize) -> (bool, Vec<Msg>) {

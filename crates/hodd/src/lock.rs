@@ -1,5 +1,6 @@
 //! hodd's local run lock: an exclusive lock on the state directory's lock file,
-//! held for the whole run and released by the OS when the process ends.
+//! held until the run has published its status, and released by the OS if the process ends
+//! before that. A step the run gave up on can outlast it (`step`).
 
 use std::fs::{File, OpenOptions, TryLockError};
 

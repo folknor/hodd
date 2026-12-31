@@ -1929,23 +1929,95 @@ fn interrupt_does_not_wait_for_a_repository_request() -> Result<()> {
         _ = child.wait()?;
     }
     let _request = request.context("the run sent no request")?;
-    let interrupted_at = std::time::Instant::now();
+    assert_interrupt_leaves_the_step(&e, child, "the repository probe")
+}
+
+/// SIGINT while a password file gives no data, as on a share that does not answer. The FIFO
+/// can only be opened for writing without blocking once the run has it open for reading.
+#[cfg(unix)]
+#[test]
+fn interrupt_does_not_wait_for_a_password_file() -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let e = Env::new()?;
+    let password = e.path("pw");
+    fs::remove_file(&password)?;
+    make_fifo(&password)?;
+    let mut child = hodd_command()
+        .args(["backup", "--config"])
+        .arg(e.config())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let started = std::time::Instant::now();
+    let writer = loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&password)
+        {
+            Err(err)
+                if err.raw_os_error() == Some(libc::ENXIO)
+                    && started.elapsed() < std::time::Duration::from_secs(30) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            other => break other,
+        }
+    };
+    if writer.is_err() {
+        child.kill()?;
+        _ = child.wait()?;
+    }
+    let _writer = writer.context("the run did not open the password file")?;
+    assert_interrupt_leaves_the_step(&e, child, "the read of the password files")
+}
+
+#[cfg(unix)]
+fn make_fifo(path: &Path) -> Result<()> {
+    let made = Command::new("mkfifo").arg(path).status()?;
+    anyhow::ensure!(made.success(), "mkfifo {}: {made}", path.display());
+    Ok(())
+}
+
+/// The exit code and stderr of a run that must end although `step` never does. One that waits
+/// for the step is killed, since nothing else would end the test.
+#[cfg(unix)]
+fn finish_without_waiting_for(
+    mut child: std::process::Child,
+    step: &str,
+) -> Result<(Option<i32>, String)> {
+    let started = std::time::Instant::now();
+    let mut waited = false;
+    while child.try_wait()?.is_none() {
+        if started.elapsed() > std::time::Duration::from_secs(25) {
+            waited = true;
+            child.kill()?;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let out = child.wait_with_output()?;
+    let log = String::from_utf8_lossy(&out.stderr).into_owned();
+    anyhow::ensure!(!waited, "the run waited for {step}: {log}");
+    Ok((out.status.code(), log))
+}
+
+/// Interrupts a run whose `step` is blocked. It ends without it, with everything written.
+#[cfg(unix)]
+fn assert_interrupt_leaves_the_step(e: &Env, child: std::process::Child, step: &str) -> Result<()> {
     let k = Command::new("kill")
         .args(["-INT", &child.id().to_string()])
         .status()?;
     assert!(k.success());
-    let out = child.wait_with_output()?;
-    let log = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(130), "{log}");
-    assert!(
-        interrupted_at.elapsed() < std::time::Duration::from_secs(25),
-        "the run waited for the request: {log}"
-    );
+    let (code, log) = finish_without_waiting_for(child, step)?;
+    assert_eq!(code, Some(130), "{log}");
     let s = e.status()?;
     assert_eq!(s["exit_code"], 130);
     assert_eq!(s["commit"], "not");
     assert!(
-        s["warnings"].to_string().contains("the repository probe"),
+        s["warnings"]
+            .to_string()
+            .contains(&format!("{step}: still running")),
         "{s}"
     );
     // The process ends without the thread only once everything is written, the logs included.
@@ -1962,6 +2034,64 @@ fn interrupt_does_not_wait_for_a_repository_request() -> Result<()> {
         "not"
     );
     Ok(())
+}
+
+/// A hook leaves a manifest that cannot be read to its end: the soft deadline ends the check,
+/// with exit 20 whatever the hook's policy, and the after hooks still run.
+#[cfg(unix)]
+fn manifest_check_ends_at_the_soft_deadline(on_failure: &str, error: &str) -> Result<()> {
+    let e = Env::initialized()?;
+    let result = e.path("cleanup-result");
+    let hook = format!(
+        r#"
+[[hook]]
+name = "stuck"
+when = "before-snapshot"
+command = {}
+manifest = true
+on-failure = "{on_failure}"
+"#,
+        hook_command(r#"exec mkfifo "$HODD_MANIFEST""#, ""),
+    );
+    e.write_config("off", &(hook + &record_result_hook(&result)))?;
+    let config = fs::read_to_string(e.config())?
+        .replace("max-runtime = \"10m\"", "max-runtime = \"5s\"")
+        .replace("cleanup-budget = \"1m\"", "cleanup-budget = \"1s\"");
+    fs::write(e.config(), config)?;
+    let child = hodd_command()
+        .args(["backup", "--config"])
+        .arg(e.config())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let (code, log) = finish_without_waiting_for(child, "the check of the manifest")?;
+    assert_eq!(code, Some(20), "{log}");
+    assert_eq!(fs::read_to_string(result)?, "timeout");
+    let s = e.status()?;
+    assert_eq!(s["commit"], "not");
+    let hook_error = s["hooks"][0]["error"].as_str().context("no hook error")?;
+    assert!(hook_error.starts_with("checking manifest "), "{s}");
+    assert!(
+        hook_error.ends_with("not finished by the run's soft deadline"),
+        "{s}"
+    );
+    assert!(s["errors"].to_string().contains(error), "{s}");
+    assert!(
+        log.contains("ending the process without its thread"),
+        "{log}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn manifest_check_of_an_abort_hook_ends_at_the_soft_deadline() -> Result<()> {
+    manifest_check_ends_at_the_soft_deadline("abort", "during before-snapshot hook stuck")
+}
+
+#[cfg(unix)]
+#[test]
+fn manifest_check_of_a_warn_hook_ends_at_the_soft_deadline() -> Result<()> {
+    manifest_check_ends_at_the_soft_deadline("warn", "worker deadline expired before VSS")
 }
 
 /// The outcome is journaled before the after hooks, so a run killed during them keeps it.

@@ -1,7 +1,7 @@
 //! One currency for every wait: an absolute instant and the bound it stands for.
 //!
 //! Every supervisor wait (process reap, hook and worker supervision, the reader join, the
-//! repository steps before the worker, the VSS create and release waits, the status lock)
+//! steps before the worker, the VSS create and release waits, the status lock)
 //! is given a [`Deadline`] and re-derives nothing: it combines the bounds it is subject to
 //! with [`Deadline::min`], folds the console close in with [`Deadline::live`] on every
 //! iteration (a close can arrive mid-wait), and on expiry reports which bound ([`Cutoff`]) ended it. Converting to a
