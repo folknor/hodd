@@ -3,6 +3,12 @@
 //! The names come from the system's account databases (NSS), so they are the ones the host
 //! itself shows, domain accounts included. A node keeps its numeric ids whatever happens
 //! here: stock restic uses a name only with `--ownership-by-name`, and falls back to the id.
+//!
+//! A directory service that is slow or down can leave different owners without a name in
+//! each backup. That rewrites the trees that name them, but no file is read again. A missing
+//! name is not filled in from the parent snapshot or an earlier run: an id can have been
+//! given to another account since, and `--ownership-by-name` would then restore the file to
+//! the previous holder, where a node without a name falls back to the id.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -18,10 +24,15 @@ const INITIAL_BUFFER_BYTES: usize = 1 << 10;
 const MAX_BUFFER_BYTES: usize = 1 << 20;
 /// Attempts at one lookup that signals keep interrupting.
 const INTERRUPTED_ATTEMPTS: usize = 8;
-/// How long one walk waits for the account databases, all its lookups together. They can ask
-/// a directory service that hangs, and a file server can have thousands of owners, so a limit
-/// per lookup would not bound the walk.
+/// How long one walk waits for the account databases, all its lookups together, apart from
+/// [`FREE_WAIT`]. They can ask a directory service that hangs, and a file server can have
+/// thousands of owners, so a limit per lookup would not bound the walk.
 const WAIT_BUDGET: Duration = Duration::from_secs(60);
+/// What each answered lookup may take without using up the budget, so that a service that
+/// answers keeps its names however many owners there are. An answer that there is no such
+/// account counts too: files of deleted accounts are common. A failed lookup is charged in
+/// full, or a service that only fails could hold up the walk for hours.
+const FREE_WAIT: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Owner {
@@ -103,17 +114,31 @@ impl Helper {
 
     /// `Err` is the reason to ask nothing more.
     fn ask(&mut self, owner: Owner) -> Result<Answer, &'static str> {
+        const USED_UP: &str = "this backup's time for user and group name lookups is used up";
+        // Checked here and not after the lookup that used it up, which may be the last one.
+        if self.left.is_zero() {
+            return Err(USED_UP);
+        }
         let asked = Instant::now();
         // A failed send means the thread is gone, which the receive reports.
         _ = self.questions.send(owner);
-        let answer = self.answers.recv_timeout(self.left);
-        self.left = self.left.saturating_sub(asked.elapsed());
-        answer.map_err(|e| match e {
-            RecvTimeoutError::Timeout => {
-                "this backup's time for user and group name lookups is used up"
-            }
-            RecvTimeoutError::Disconnected => "the lookup thread ended",
-        })
+        let answer = self
+            .answers
+            .recv_timeout(self.left.saturating_add(FREE_WAIT))
+            .map_err(|e| match e {
+                RecvTimeoutError::Timeout => USED_UP,
+                RecvTimeoutError::Disconnected => "the lookup thread ended",
+            })?;
+        self.left = self.left.saturating_sub(charge(asked.elapsed(), &answer));
+        Ok(answer)
+    }
+}
+
+/// What a lookup that took `waited` costs the budget.
+fn charge(waited: Duration, answer: &Answer) -> Duration {
+    match answer {
+        Ok(_) => waited.saturating_sub(FREE_WAIT),
+        Err(_) => waited,
     }
 }
 
@@ -177,7 +202,7 @@ impl Lookups {
         };
         match helper.ask(owner) {
             Ok(answer) => Some(answer),
-            Err(why) => self.stop(&format!("{why}, last asked for {owner}")),
+            Err(why) => self.stop(&format!("{why}, at {owner}")),
         }
     }
 
@@ -353,6 +378,59 @@ mod tests {
             names.take_notes().as_slice(),
             [MetadataNote::OwnerNamesStopped(why)] if why.contains("user id 2")
         ));
+    }
+
+    #[test]
+    fn only_an_answered_lookup_has_free_time() {
+        let failed = || Err(io::Error::from_raw_os_error(libc::EIO));
+        let ms = Duration::from_millis;
+        for (waited, answer, cost) in [
+            (FREE_WAIT, Ok(Some(b"alex".to_vec())), ms(0)),
+            (FREE_WAIT, Ok(None), ms(0)),
+            (FREE_WAIT + ms(5), Ok(None), ms(5)),
+            (ms(5), failed(), ms(5)),
+            (FREE_WAIT + ms(5), failed(), FREE_WAIT + ms(5)),
+        ] {
+            assert_eq!(charge(waited, &answer), cost, "{waited:?} {answer:?}");
+        }
+    }
+
+    /// Together the answers take longer than the budget, and still every owner has its name.
+    #[test]
+    fn answers_within_the_free_time_never_use_up_the_budget() {
+        fn slow(_: Owner) -> Answer {
+            thread::sleep(Duration::from_millis(2));
+            Ok(Some(b"name".to_vec()))
+        }
+        let names = OwnerNames::new(slow, Duration::from_millis(150));
+        for id in 0..50 {
+            assert_eq!(names.of(id, id).0.as_deref(), Some("name"), "{id}");
+        }
+        assert_eq!(names.take_notes(), []);
+    }
+
+    /// The lookup that uses up the budget is still recorded. Only an owner that then goes
+    /// without a name is worth a note.
+    #[test]
+    fn a_spent_budget_is_reported_by_the_next_new_owner() {
+        fn failing(owner: Owner) -> Answer {
+            match owner {
+                Owner::User(1) => {
+                    thread::sleep(Duration::from_millis(5));
+                    Err(io::Error::from_raw_os_error(libc::EIO))
+                }
+                _ => Ok(Some(b"staff".to_vec())),
+            }
+        }
+        let names = OwnerNames::new(failing, Duration::from_millis(1));
+        assert_eq!(names.of(1, 1), (None, None));
+        assert!(matches!(
+            names.take_notes().as_slice(),
+            [MetadataNote::OwnerName(_), MetadataNote::OwnerNamesStopped(why)]
+                if why.contains("group id 1")
+        ));
+        assert_eq!(names.of(2, 2), (None, None));
+        assert_eq!(names.take_notes(), []);
     }
 
     #[test]
