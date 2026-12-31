@@ -19,6 +19,11 @@ opt-level = 3
 [profile.dev.package.poly1305]
 opt-level = 3
 
+# The interop tests archive 60,500 files and round-trip every Unicode scalar in
+# names. Keep debug assertions, but optimise the repository code they exercise.
+[profile.test.package.hodd-repo]
+opt-level = 2
+
 [workspace.dependencies]
 thiserror = "2"
 log = "0.4"
