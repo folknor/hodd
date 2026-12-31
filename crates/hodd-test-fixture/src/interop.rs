@@ -86,6 +86,8 @@ pub struct Restic {
     /// The rest-server login, as user name and password.
     login: Option<(String, String)>,
     working_dir: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    as_root: bool,
 }
 
 impl Restic {
@@ -102,7 +104,17 @@ impl Restic {
             password_file: password_file.into(),
             login: None,
             working_dir: None,
+            #[cfg(target_os = "linux")]
+            as_root: false,
         })
+    }
+
+    /// Run restic as root over this user's files ([`crate::namespace::as_root`]).
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn as_root(mut self) -> Self {
+        self.as_root = true;
+        self
     }
 
     /// Give restic this rest-server login through its environment.
@@ -133,6 +145,10 @@ impl Restic {
     pub fn run<S: AsRef<OsStr>>(&self, args: &[S]) -> io::Result<Output> {
         let mut command = Command::new(&self.binary);
         let _ = command.env_clear().env("TZ", "UTC");
+        #[cfg(target_os = "linux")]
+        if self.as_root {
+            let _ = crate::namespace::as_root(&mut command);
+        }
         if let Some(dir) = &self.working_dir {
             let _ = command.current_dir(dir);
         }

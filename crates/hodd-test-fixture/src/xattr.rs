@@ -12,9 +12,12 @@ use std::{
     process::Command,
 };
 
-/// `CAP_NET_RAW` in the permitted set and the effective bit, as `setcap cap_net_raw=ep` stores
-/// it (`struct vfs_cap_data`, revision 2).
-const NET_RAW: [u8; 20] = {
+use crate::namespace::in_new_namespace;
+
+/// The file capability [`file_capability`] sets, as root reads it: `CAP_NET_RAW` in the
+/// permitted set and the effective bit, as `setcap cap_net_raw=ep` stores it
+/// (`struct vfs_cap_data`, revision 2).
+pub const NET_RAW: [u8; 20] = {
     let mut data = [0; 20];
     data[0] = 1;
     data[3] = 2;
@@ -56,24 +59,32 @@ pub fn set(path: &Path, name: &[u8], value: &[u8]) -> io::Result<()> {
     set_raw(&c_path(path)?, &CString::new(name)?, value)
 }
 
-/// Whether `path` has the attribute `name`, whatever its namespace.
+/// The value of the attribute `name` of `path`, whatever its namespace, or `None` without one.
 ///
 /// # Errors
 ///
 /// Returns the system's error.
-pub fn has(path: &Path, name: &CStr) -> io::Result<bool> {
-    let path = c_path(path)?;
-    // SAFETY: both strings are NUL-terminated, and a length of zero asks for the size only.
-    let len = unsafe { libc::lgetxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
-    if len >= 0 {
-        return Ok(true);
+pub fn get(path: &Path, name: &CStr) -> io::Result<Option<Vec<u8>>> {
+    match get_raw(&c_path(path)?, name) {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.raw_os_error() == Some(libc::ENODATA) => Ok(None),
+        Err(e) => Err(e),
     }
-    let e = io::Error::last_os_error();
-    if e.raw_os_error() == Some(libc::ENODATA) {
-        Ok(false)
-    } else {
-        Err(e)
-    }
+}
+
+fn get_raw(path: &CStr, name: &CStr) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; 1 << 16];
+    // SAFETY: both strings are NUL-terminated and buf is writable for its length.
+    let len = unsafe {
+        libc::lgetxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    buf.truncate(usize::try_from(len).map_err(|_| io::Error::last_os_error())?);
+    Ok(buf)
 }
 
 /// Every attribute of `path` but the `security.*` ones, which the host may add by itself.
@@ -92,17 +103,7 @@ pub fn all(path: &Path) -> io::Result<BTreeMap<Vec<u8>, Vec<u8>>> {
         .filter(|name| !name.starts_with(b"security."))
         .map(|name| {
             let name = CStr::from_bytes_with_nul(name).map_err(io::Error::other)?;
-            // SAFETY: both strings are NUL-terminated and buf is writable for its length.
-            let len = unsafe {
-                libc::lgetxattr(
-                    path.as_ptr(),
-                    name.as_ptr(),
-                    buf.as_mut_ptr().cast(),
-                    buf.len(),
-                )
-            };
-            let len = usize::try_from(len).map_err(|_| io::Error::last_os_error())?;
-            Ok((name.to_bytes().to_vec(), buf[..len].to_vec()))
+            Ok((name.to_bytes().to_vec(), get_raw(&path, name)?))
         })
         .collect()
 }
@@ -153,7 +154,7 @@ pub fn file_capability(path: &Path) -> io::Result<bool> {
         Some(_) => match set {
             Err(e)
                 if e.kind() == io::ErrorKind::PermissionDenied
-                    && !has(path, c"security.capability")? =>
+                    && get(path, c"security.capability")?.is_none() =>
             {
                 Ok(false)
             }
@@ -174,34 +175,11 @@ fn set_file_capability(path: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
         done => return done,
     }
-    // SAFETY: these calls have no preconditions.
-    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-    let maps = [
-        (c"/proc/self/setgroups", "deny".to_owned()),
-        (c"/proc/self/uid_map", format!("0 {uid} 1")),
-        (c"/proc/self/gid_map", format!("0 {gid} 1")),
-    ];
     let mut child = Command::new("true");
-    let in_namespace = move || {
-        // SAFETY: no preconditions; it changes only the forked child.
-        check(unsafe { libc::unshare(libc::CLONE_NEWUSER) })?;
-        for (file, text) in &maps {
-            // SAFETY: the path is NUL-terminated and text is readable for its length.
-            let written = unsafe {
-                match libc::open(file.as_ptr(), libc::O_WRONLY) {
-                    -1 => -1,
-                    fd => libc::write(fd, text.as_ptr().cast(), text.len()),
-                }
-            };
-            if written < 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        set_raw(&path, name, &NET_RAW)
-    };
-    // SAFETY: the closure makes system calls only and allocates nothing, so it is safe in the
-    // child of a threaded process.
-    let status = unsafe { child.pre_exec(in_namespace) }.status()?;
+    _ = in_new_namespace(&mut child);
+    // SAFETY: the closure makes one system call and allocates nothing, so it is safe in the
+    // child of a threaded process. It runs after the one that enters the namespace.
+    let status = unsafe { child.pre_exec(move || set_raw(&path, name, &NET_RAW)) }.status()?;
     if status.success() {
         Ok(())
     } else {

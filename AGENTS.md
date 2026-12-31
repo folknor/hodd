@@ -32,9 +32,11 @@ Use `brokkr` (not `cargo`) for check/test. Output is never capped or scoped: eve
 - The interop tests need release binaries of restic and rest-server in `interop-bin/` (gitignored). Fetch them with `scripts/fetch-interop-bins.sh`.
 - Tests must not need programs installed on the host beyond a base system. Put a fake on `PATH` instead, as
   `crates/hodd/tests/iso.rs` does for ReaR and xorriso.
-- On Linux two tests need a file capability, which an ordinary user sets from a new user namespace. They fail
+- On Linux some tests need a file capability, which an ordinary user sets from a new user namespace. They fail
   where that is refused, such as under Ubuntu's `kernel.apparmor_restrict_unprivileged_userns=1`. In a sandbox
   that cannot allow it, `HODD_TEST_NO_FILE_CAPABILITIES=1` leaves them out.
+- On Linux x86_64 a test needs a block device node directly in `/dev`. It reads only the node's metadata. In a
+  container without one, `HODD_TEST_NO_BLOCK_DEVICE=1` leaves the test out.
 - The script checks need PowerShell 7.2, PSScriptAnalyzer and actionlint in `lint-bin/` (gitignored), pinned in `scripts/lint-versions.env`. Fetch them with `scripts/fetch-lint-tools.sh`.
 
 ## Invariants

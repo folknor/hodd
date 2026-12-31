@@ -34,7 +34,7 @@ mod linux {
     };
     use hodd_source::{CONTENT_NOT_CAPTURED, EXTENDED_ATTRIBUTES};
     use hodd_test_fixture::interop::{self, Restic};
-    use hodd_test_fixture::xattr;
+    use hodd_test_fixture::{namespace, xattr};
     use serde_json::Value;
     use ureq::Agent;
     use ureq::http::StatusCode;
@@ -900,6 +900,22 @@ vss = "off"
     /// Backs up `roots` with hodd into a new local repository and returns the snapshot id, the
     /// status and stock restic for that repository.
     fn local_backup(d: &Path, roots: &[&Path]) -> Result<(String, Value, Restic)> {
+        let (config, restic) = local_setup(d, roots)?;
+        back_up_with_hodd(&config)?;
+        let (id, status) = last_backup(d)?;
+        Ok((id, status, restic))
+    }
+
+    /// The snapshot id and the status of the last backup with a config from [`local_setup`].
+    fn last_backup(d: &Path) -> Result<(String, Value)> {
+        let status: Value = serde_json::from_slice(&fs::read(d.join("status.json"))?)?;
+        let id = status["snapshot_id"].as_str().context("snapshot ID")?;
+        Ok((id.to_owned(), status))
+    }
+
+    /// Creates a local repository and a config that backs up `roots` to it, and returns the
+    /// config and stock restic for that repository.
+    fn local_setup(d: &Path, roots: &[&Path]) -> Result<(PathBuf, Restic)> {
         let (repo, password, config) = (d.join("repo"), d.join("pw"), d.join("hodd.toml"));
         fs::write(&password, b"secret\n")?;
         let roots = roots
@@ -927,14 +943,7 @@ vss = "off"
                 password = password.display(),
             ),
         )?;
-        back_up_with_hodd(&config)?;
-        let status: Value = serde_json::from_slice(&fs::read(d.join("status.json"))?)?;
-        let id = status["snapshot_id"].as_str().context("snapshot ID")?;
-        Ok((
-            id.to_owned(),
-            status.clone(),
-            Restic::new(repo.into_os_string(), &password)?,
-        ))
+        Ok((config, Restic::new(repo.into_os_string(), &password)?))
     }
 
     /// Backs up `roots` with stock restic, reading every file, and returns the snapshot id.
@@ -1111,13 +1120,149 @@ vss = "off"
         let target = d.join("restore");
         restic.run(&["restore", &id, "--target", utf8_path(&target)?])?;
         let restored = target.join(file.strip_prefix("/")?);
-        assert!(xattr::has(&file, c"security.capability")?);
+        assert!(xattr::get(&file, c"security.capability")?.is_some());
         assert!(
-            !xattr::has(&restored, c"security.capability")?,
+            xattr::get(&restored, c"security.capability")?.is_none(),
             "the restore could set a capability: running as root?"
         );
         assert_eq!(xattr::all(&restored)?, xattr::all(&file)?);
         assert_eq!(xattr::all(&restored)?.len(), 2);
+        Ok(())
+    }
+
+    /// Root gets a file capability back, beside the other attributes. Restic also gives root's
+    /// files their owner, and the kernel drops a capability when the owner is set, so the order
+    /// of the two counts. An ordinary user's test runs both programs as root of a user
+    /// namespace, where they read and write the capability as root of a host does. Only the
+    /// kernel's stored form differs: it adds the namespace's owner.
+    #[test]
+    fn restic_restores_a_file_capability_as_root() -> Result<()> {
+        // `xattr::NET_RAW` in base64.
+        const NET_RAW: &str = "AQAAAgAgAAAAAAAAAAAAAAAAAAA=";
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let d = dir.path();
+        let data = d.join("data");
+        fs::create_dir(&data)?;
+        let file = data.join("capable");
+        fs::write(&file, b"capable")?;
+        let acl = xattr::acl_for_user(file.metadata()?.uid());
+        xattr::set(&file, b"system.posix_acl_access", &acl)?;
+        xattr::set(&file, b"user.note", b"beside")?;
+        if !xattr::file_capability(&file)? {
+            return Ok(());
+        }
+
+        let (config, restic) = local_setup(d, &[&data])?;
+        succeed(namespace::as_root(&mut backup_command(&config)))?;
+        let (id, _) = last_backup(d)?;
+        // The directories above belong to nobody in the namespace, so they are left out.
+        let subtree = format!("{id}:{}", data.display());
+        let tree = json_output(&restic, &["cat", "tree", &subtree])?;
+        let node = tree_node(&tree, "capable")?;
+        assert_eq!((&node["uid"], &node["gid"]), (&0.into(), &0.into()));
+        let recorded = node_xattrs(&tree, "capable")?;
+        let capability = recorded
+            .iter()
+            .find(|(name, _)| name == "security.capability");
+        assert_eq!(
+            capability.map(|(_, value)| value.as_str()),
+            Some(NET_RAW),
+            "{recorded:?}"
+        );
+
+        let target = d.join("restore");
+        restic
+            .as_root()
+            .run(&["restore", &subtree, "--target", utf8_path(&target)?])?;
+        let restored = target.join("capable");
+        assert_eq!(fs::read(&restored)?, b"capable");
+        let capability = xattr::get(&restored, c"security.capability")?;
+        // The stored form starts with the revision, which differs in a namespace. The rest of
+        // what root wrote follows, and the restored file must have all of the original's.
+        assert_eq!(
+            capability.as_deref().and_then(|value| value.get(4..20)),
+            Some(&xattr::NET_RAW[4..]),
+            "{capability:?}"
+        );
+        assert_eq!(capability, xattr::get(&file, c"security.capability")?);
+        assert_eq!(xattr::all(&restored)?, xattr::all(&file)?);
+        assert_eq!(xattr::all(&restored)?.len(), 2);
+        Ok(())
+    }
+
+    /// Set to `1` where `/dev` has no block device, as in a container.
+    const NO_BLOCK_DEVICE_VAR: &str = "HODD_TEST_NO_BLOCK_DEVICE";
+
+    /// The first block device node directly in `/dev`. Creating one takes root of the whole
+    /// system. `None` means that the environment declares there is none, and that this is so.
+    /// Without the declaration it is an error, so the test does not lose its coverage unnoticed.
+    fn block_device() -> Result<Option<PathBuf>> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir("/dev")? {
+            let entry = entry?;
+            if entry.file_type()?.is_block_device() {
+                found.push(entry.path());
+            }
+        }
+        found.sort();
+        let declared = std::env::var_os(NO_BLOCK_DEVICE_VAR);
+        if let Some(value) = &declared {
+            anyhow::ensure!(value == "1", "{NO_BLOCK_DEVICE_VAR} takes only the value 1");
+        }
+        match (found.into_iter().next(), declared) {
+            (None, None) => anyhow::bail!(
+                "/dev has no block device. Where that is so, set {NO_BLOCK_DEVICE_VAR}=1 to \
+                 leave out what needs one"
+            ),
+            (Some(device), Some(_)) => {
+                anyhow::bail!(
+                    "{NO_BLOCK_DEVICE_VAR} is set, but {} exists",
+                    device.display()
+                )
+            }
+            (device, _) => Ok(device),
+        }
+    }
+
+    /// Hodd records a real block device as stock restic does, as far as this user can read its
+    /// metadata. Neither program opens it.
+    #[test]
+    fn a_block_device_is_recorded_as_stock_restic_records_it() -> Result<()> {
+        let Some(device) = block_device()? else {
+            return Ok(());
+        };
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let d = dir.path();
+        let before = device.symlink_metadata()?;
+        let (id, _, restic) = local_backup(d, &[&device])?;
+        restic.run(&["check", "--read-data"])?;
+        assert_nothing_to_repair(&restic, &id)?;
+        let stock_id = stock_backup(&restic, &[&device])?;
+        assert_ne!(stock_id, id);
+        let after = device.symlink_metadata()?;
+        assert_eq!(
+            (before.ino(), before.rdev()),
+            (after.ino(), after.rdev()),
+            "{} was replaced meanwhile",
+            device.display()
+        );
+
+        let node = |id: &str| -> Result<Value> {
+            let mut node = directory_node(&restic, id, &device)?;
+            assert_eq!(node["type"], "dev", "{node}");
+            assert_eq!(node["device"], before.rdev(), "{node}");
+            assert_eq!(node["inode"], before.ino(), "{node}");
+            // Go's mode bit for a device above the permissions.
+            let mode = (1 << 26) | (before.mode() & 0o777);
+            assert_eq!(node["mode"], mode, "{node}");
+            // Whoever uses the device changes these between the two backups.
+            for changing in ["mtime", "atime", "ctime"] {
+                let removed = node.as_object_mut().context("node")?.remove(changing);
+                assert!(removed.is_some(), "{changing}");
+            }
+            Ok(node)
+        };
+        assert_eq!(node(&id)?, node(&stock_id)?);
         Ok(())
     }
 
@@ -1260,11 +1405,17 @@ vss = "off"
     }
 
     fn back_up_with_hodd(config: &Path) -> Result<()> {
-        let out = Command::new(env!("CARGO_BIN_EXE_hodd"))
-            .env_clear()
-            .args(["backup", "--config"])
-            .arg(config)
-            .output()?;
+        succeed(&mut backup_command(config))
+    }
+
+    fn backup_command(config: &Path) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hodd"));
+        command.env_clear().args(["backup", "--config"]).arg(config);
+        command
+    }
+
+    fn succeed(command: &mut Command) -> Result<()> {
+        let out = command.output()?;
         assert!(
             out.status.success(),
             "{}",

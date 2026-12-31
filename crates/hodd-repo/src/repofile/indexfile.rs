@@ -354,4 +354,259 @@ mod tests {
         _ = restic.run(&["check", "--read-data"])?;
         Ok(())
     }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    mod wrong_lengths {
+        use std::{
+            collections::BTreeSet,
+            io::Cursor,
+            path::{Path, PathBuf},
+            sync::{Arc, LazyLock},
+        };
+
+        use anyhow::Context;
+        use hodd_test_fixture::{TestDir, interop::Restic};
+
+        use super::*;
+        use crate::{
+            BackupOptions, ByteSize, ConfigOptions, Credentials, IndexLengthMismatch,
+            IndexedIdsStatus, KeyOptions, ReadSource, ReadSourceEntry, ReadSourceError, Repository,
+            RepositoryOptions, SnapshotOptions, WriteBackend,
+            backend::decrypt::{DecryptReadBackend, DecryptWriteBackend, ListedFile},
+            backends::LocalBackend,
+            crypto::hasher::hash,
+            diagnostics::Recorded,
+            repofile::{Node, NodeType, SnapshotFile, configfile::Chunker},
+        };
+
+        const CHUNK: u32 = 16 * 1024;
+
+        fn chunk(byte: u8) -> Vec<u8> {
+            vec![byte; CHUNK as usize]
+        }
+
+        /// Files below `/src`, by name.
+        struct Files(Vec<(&'static str, Vec<u8>)>);
+
+        impl ReadSource for Files {
+            type Open = Cursor<Vec<u8>>;
+            type Iter = std::vec::IntoIter<Result<ReadSourceEntry<Self::Open>, ReadSourceError>>;
+
+            fn roots(&self) -> &[PathBuf] {
+                static ROOT: LazyLock<[PathBuf; 1]> = LazyLock::new(|| ["/src".into()]);
+                &ROOT[..]
+            }
+
+            fn entries(&self) -> Self::Iter {
+                let root = &self.roots()[0];
+                let mut entries = ReadSourceEntry::synthesised_directories(root);
+                // Restic gives a restored file the owner in its node.
+                let owner = entries[0].node.meta.clone();
+                entries.extend(self.0.iter().map(|(name, content)| {
+                    let mut meta = owner.clone();
+                    meta.mode = Some(0o600);
+                    meta.size = content.len() as u64;
+                    ReadSourceEntry {
+                        path: root.join(name),
+                        node: Node::new_node(name.as_ref(), NodeType::File, meta),
+                        open: Some(Cursor::new(content.clone())),
+                    }
+                }));
+                entries.into_iter().map(Ok).collect::<Vec<_>>().into_iter()
+            }
+        }
+
+        type Indexed = Repository<IndexedIdsStatus>;
+
+        struct Fixture {
+            dir: TestDir,
+            backend: Arc<LocalBackend>,
+            restic: Restic,
+        }
+
+        impl Fixture {
+            /// A repository with chunks of a fixed size.
+            fn new() -> anyhow::Result<Self> {
+                let dir = TestDir::new()?;
+                let path = dir.path().join("repo");
+                let password = dir.path().join("password");
+                std::fs::write(&password, "test\n")?;
+                let backend = Arc::new(LocalBackend::new(&path));
+                let config = ConfigOptions {
+                    set_chunker: Some(Chunker::FixedSize),
+                    set_chunk_size: Some(ByteSize::kib(16)),
+                    ..ConfigOptions::default()
+                };
+                _ = Repository::new(&RepositoryOptions::default(), backend.clone()).init(
+                    "test",
+                    &KeyOptions::cheap_kdf(),
+                    &config,
+                )?;
+                // Restic wants to write its locks there.
+                std::fs::create_dir_all(path.join("locks"))?;
+                Ok(Self {
+                    backend,
+                    restic: Restic::new(&path, &password)?,
+                    dir,
+                })
+            }
+
+            fn open(&self) -> anyhow::Result<Indexed> {
+                let repo = Repository::new(&RepositoryOptions::default(), self.backend.clone());
+                Ok(repo
+                    .open(&Credentials::password("test"))?
+                    .to_indexed_ids()?)
+            }
+
+            fn indexes(&self) -> anyhow::Result<Vec<(IndexId, IndexFile)>> {
+                let mut indexes = Vec::new();
+                for listed in self.open()?.dbe().stream_all::<IndexFile>()? {
+                    let ListedFile::Read(id, index) = listed? else {
+                        anyhow::bail!("expected a readable index");
+                    };
+                    indexes.push((id, index));
+                }
+                Ok(indexes)
+            }
+
+            /// The lengths the index states for `id`, one for each pack that has it.
+            fn lengths(&self, id: BlobId) -> anyhow::Result<Vec<Option<u32>>> {
+                let mut packs = BTreeSet::new();
+                let mut lengths = Vec::new();
+                for pack in self
+                    .indexes()?
+                    .into_iter()
+                    .flat_map(|(_, index)| index.packs)
+                {
+                    for blob in pack.blobs.iter().filter(|blob| blob.id == id) {
+                        assert!(packs.insert(pack.id), "twice in one pack");
+                        lengths.push(blob.location.uncompressed_length.map(NonZeroU32::get));
+                    }
+                }
+                lengths.sort_unstable();
+                Ok(lengths)
+            }
+
+            /// Makes one index entry of each of `ids` say a byte too much.
+            fn falsify(&self, ids: [BlobId; 2]) -> anyhow::Result<()> {
+                let repo = self.open()?;
+                let mut wrong = BTreeSet::new();
+                for (index_id, mut index) in self.indexes()? {
+                    for blob in index.packs.iter_mut().flat_map(|pack| &mut pack.blobs) {
+                        if ids.contains(&blob.id) && wrong.insert(blob.id) {
+                            blob.location.uncompressed_length = NonZeroU32::new(CHUNK + 1);
+                        }
+                    }
+                    // An index file that did not change keeps its name.
+                    if repo.dbe().save_file(&index)? != *index_id {
+                        repo.dbe().remove(FileType::Index, &index_id)?;
+                    }
+                }
+                Ok(())
+            }
+
+            fn restore(&self, snapshot: &SnapshotFile, target: &str) -> anyhow::Result<PathBuf> {
+                let target = self.dir.path().join(target);
+                let id = format!("{}:/src", snapshot.id.to_hex().as_str());
+                let to = target.to_str().context("UTF-8 path")?;
+                _ = self.restic.run(&["restore", &id, "--target", to])?;
+                Ok(target)
+            }
+        }
+
+        /// Backs up without a parent, so every file is read.
+        fn back_up(
+            repo: &Indexed,
+            files: &[(&'static str, &Vec<u8>)],
+        ) -> anyhow::Result<(SnapshotFile, Vec<(PathBuf, IndexLengthMismatch)>)> {
+            let files = files
+                .iter()
+                .map(|&(name, content)| (name, content.clone()))
+                .collect();
+            let diagnostics = Recorded::default();
+            let snapshot = repo.archive(
+                &BackupOptions::default(),
+                None,
+                &Files(files),
+                SnapshotOptions::default().to_snapshot()?,
+                &diagnostics,
+            )?;
+            assert_eq!(diagnostics.source_errors(), []);
+            let mut found = std::mem::take(&mut *diagnostics.length_mismatches.lock().unwrap());
+            found.sort_by(|a, b| a.0.cmp(&b.0));
+            Ok((snapshot, found))
+        }
+
+        /// The procedure docs/maintenance.md gives for a backup's warning about chunk lengths.
+        /// Only the index is wrong here: the pack headers, which the repair reads, are right.
+        #[test]
+        fn a_rebuilt_index_ends_the_reports() -> anyhow::Result<()> {
+            let single = [chunk(b'a'), chunk(b'b')].concat();
+            let double = [chunk(b'c'), chunk(b'd')].concat();
+            let in_one_pack = BlobId::from(hash(&chunk(b'a')));
+            let in_two_packs = BlobId::from(hash(&chunk(b'c')));
+            let fixture = Fixture::new()?;
+
+            // Neither of two backups at the same time knows the other's packs, so both store
+            // the file.
+            let (one, other) = (fixture.open()?, fixture.open()?);
+            _ = back_up(&one, &[("double", &double)])?;
+            _ = back_up(&other, &[("double", &double)])?;
+            let both = [("double", &double), ("single", &single)];
+            let (first, found) = back_up(&fixture.open()?, &both)?;
+            assert_eq!(found, []);
+            assert_eq!(fixture.lengths(in_one_pack)?, [Some(CHUNK)]);
+            assert_eq!(fixture.lengths(in_two_packs)?, [Some(CHUNK); 2]);
+
+            fixture.falsify([in_one_pack, in_two_packs])?;
+            assert_eq!(fixture.lengths(in_one_pack)?, [Some(CHUNK + 1)]);
+            assert_eq!(
+                fixture.lengths(in_two_packs)?,
+                [Some(CHUNK), Some(CHUNK + 1)]
+            );
+
+            // What the warning says of restores, apart from the repair: restic reports success
+            // and puts the second chunk a byte too far. If another restic does better, the
+            // guide should say for which versions this holds.
+            let restored = std::fs::read(fixture.restore(&first, "before")?.join("single"))?;
+            let shifted = [chunk(b'a'), vec![0], chunk(b'b')].concat();
+            assert!(restored == shifted, "{} bytes", restored.len());
+
+            let (second, found) = back_up(&fixture.open()?, &both)?;
+            let found: Vec<_> = found
+                .iter()
+                .map(|(path, m)| {
+                    let indexed = m.indexed.map(NonZeroU32::get);
+                    (path.as_path(), m.chunks, m.offset, m.length, indexed)
+                })
+                .collect();
+            let length = u64::from(CHUNK);
+            assert_eq!(
+                found,
+                [
+                    (Path::new("/src/double"), 1, 0, length, None),
+                    (Path::new("/src/single"), 1, 0, length, Some(CHUNK + 1)),
+                ]
+            );
+
+            let repair = ["repair", FileType::Index.dirname(), "--read-all-packs"];
+            _ = fixture.restic.run(&repair)?;
+            assert_eq!(fixture.lengths(in_one_pack)?, [Some(CHUNK)]);
+            assert_eq!(fixture.lengths(in_two_packs)?, [Some(CHUNK); 2]);
+            let (third, found) = back_up(&fixture.open()?, &both)?;
+            assert_eq!(found, []);
+            for (snapshot, target) in [(&first, "first"), (&second, "second"), (&third, "third")] {
+                assert_eq!(snapshot.tree, first.tree);
+                let target = fixture.restore(snapshot, target)?;
+                assert!(std::fs::read(target.join("single"))? == single);
+                assert!(std::fs::read(target.join("double"))? == double);
+            }
+            for snapshot in [second, third] {
+                let summary = snapshot.summary.context("summary")?;
+                assert_eq!((summary.files_new, summary.data_blobs), (2, 0));
+            }
+            _ = fixture.restic.run(&["check", "--read-data"])?;
+            Ok(())
+        }
+    }
 }

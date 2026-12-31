@@ -6,7 +6,8 @@
 //! `cargo clean` and Cargo's build-directory layout do not touch it.
 //!
 //! [`interop`] locates and runs the pinned stock restic and rest-server releases. `xattr` sets
-//! and lists Linux extended attributes. On Windows `acl` and `ea` make permissions and extended
+//! and lists Linux extended attributes, and `namespace` runs commands as root of a user
+//! namespace. On Windows `acl` and `ea` make permissions and extended
 //! attributes, and `console` sends console events. The Windows test scripts reach these three
 //! through the `hodd-fixture` program.
 
@@ -17,6 +18,8 @@ pub mod console;
 #[cfg(any(windows, test))]
 pub mod ea;
 pub mod interop;
+#[cfg(target_os = "linux")]
+pub mod namespace;
 #[cfg(target_os = "linux")]
 pub mod xattr;
 
