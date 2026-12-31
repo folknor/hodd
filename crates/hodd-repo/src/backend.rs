@@ -14,7 +14,7 @@ use std::{
     sync::Arc,
 };
 
-use bytes::{Buf, Bytes, buf::Reader};
+use bytes::Bytes;
 
 use serde::{Deserialize, Serialize};
 
@@ -808,32 +808,137 @@ impl BytesList {
         self.0.push(bytes);
     }
 
-    /// Turn this `BytesList` into a `Read`er
+    /// Reads the content from its start, without copying it into one piece first. Every call
+    /// starts over, so an upload that is sent again takes a new reader.
     #[must_use]
-    pub(crate) fn reader(self) -> BytesListReader {
-        let mut remaining = self.0.into_iter();
-        let reader = remaining.next().unwrap_or_default().reader();
-        BytesListReader { remaining, reader }
+    pub fn reader(&self) -> BytesListReader<'_> {
+        BytesListReader {
+            chunk: &[],
+            rest: self.0.iter(),
+            left: self.0.iter().map(|bytes| bytes.len() as u64).sum(),
+        }
     }
 }
 
+/// A position in a [`BytesList`]; see [`BytesList::reader`].
 #[derive(Debug)]
-pub(crate) struct BytesListReader {
-    remaining: std::vec::IntoIter<Bytes>,
-    reader: Reader<Bytes>,
+pub struct BytesListReader<'a> {
+    /// What is left of the chunk at the position.
+    chunk: &'a [u8],
+    /// The chunks after it.
+    rest: std::slice::Iter<'a, Bytes>,
+    /// The bytes in both.
+    left: u64,
 }
 
-impl Read for BytesListReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            match self.reader.read(buf) {
-                Ok(0) => match self.remaining.next() {
-                    None => break Ok(0),
-                    Some(bytes) => self.reader = bytes.reader(),
-                },
-                result => break result,
-            }
+impl<'a> BytesListReader<'a> {
+    /// The number of bytes not read yet.
+    #[must_use]
+    pub const fn left(&self) -> u64 {
+        self.left
+    }
+
+    /// Takes the next bytes that lie in one piece, at most `max`. Empty only at the end or
+    /// if `max` is 0.
+    fn take_piece(&mut self, max: usize) -> &'a [u8] {
+        while self.chunk.is_empty() {
+            let Some(next) = self.rest.next() else {
+                return &[];
+            };
+            self.chunk = next;
         }
+        let (piece, chunk) = self.chunk.split_at(max.min(self.chunk.len()));
+        self.chunk = chunk;
+        self.left -= piece.len() as u64;
+        piece
+    }
+
+    /// Reads `data.len()` bytes and returns whether they are `data`. After `false` the
+    /// position is anywhere up to the end of those bytes.
+    #[must_use]
+    pub fn next_is(&mut self, mut data: &[u8]) -> bool {
+        while !data.is_empty() {
+            let piece = self.take_piece(data.len());
+            let Some(rest) = data.strip_prefix(piece).filter(|_| !piece.is_empty()) else {
+                return false;
+            };
+            data = rest;
+        }
+        true
+    }
+}
+
+impl Read for BytesListReader<'_> {
+    /// Fills `buf` across chunks and never fails. An HTTP body is sent one read at a time, so
+    /// a read that ended with its chunk would send every small blob of a pack on its own.
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            let piece = self.take_piece(buf.len() - filled);
+            if piece.is_empty() {
+                break;
+            }
+            buf[filled..filled + piece.len()].copy_from_slice(piece);
+            filled += piece.len();
+        }
+        Ok(filled)
+    }
+}
+
+#[cfg(test)]
+mod bytes_list_tests {
+    use super::*;
+
+    /// Chunks of these sizes, and their content in one piece.
+    fn list(sizes: &[usize]) -> (BytesList, Vec<u8>) {
+        let flat: Vec<u8> = (0..=u8::MAX).cycle().take(sizes.iter().sum()).collect();
+        let mut list = BytesList::default();
+        let mut at = 0;
+        for size in sizes {
+            list.add(Bytes::copy_from_slice(&flat[at..at + size]));
+            at += size;
+        }
+        (list, flat)
+    }
+
+    #[test]
+    fn a_reader_fills_the_buffer_across_chunks_and_starts_over() -> io::Result<()> {
+        let (list, flat) = list(&[0, 3, 0, 0, 5, 300, 1, 0]);
+        for size in [1, 4, 7, 128, 400] {
+            let mut reader = list.reader();
+            assert_eq!(reader.left(), flat.len() as u64);
+            assert_eq!(reader.read(&mut [])?, 0);
+            let mut buf = vec![0; size];
+            for expected in flat.chunks(size) {
+                let n = reader.read(&mut buf)?;
+                assert_eq!(&buf[..n], expected);
+            }
+            assert_eq!(reader.left(), 0);
+            assert_eq!(reader.read(&mut buf)?, 0);
+        }
+        for empty in [BytesList::default(), BytesList::from(Vec::new())] {
+            assert_eq!(empty.reader().left(), 0);
+            assert_eq!(empty.reader().read(&mut [0; 4])?, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_reader_compares_across_chunks() {
+        let (list, flat) = list(&[0, 3, 0, 5, 300, 0]);
+        for size in [1, 4, 7, 128, 400] {
+            let mut reader = list.reader();
+            assert!(flat.chunks(size).all(|data| reader.next_is(data)));
+            assert_eq!(reader.left(), 0);
+            assert!(reader.next_is(&[]));
+            assert!(!reader.next_is(&[0]));
+        }
+        let mut other = flat.clone();
+        other[6] ^= 1;
+        assert!(!list.reader().next_is(&other));
+        let mut longer = flat;
+        longer.push(0);
+        assert!(!list.reader().next_is(&longer));
     }
 }
 

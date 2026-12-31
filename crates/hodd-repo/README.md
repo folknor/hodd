@@ -396,6 +396,10 @@ in this directory, copied from upstream). hodd's changes are under the same term
   the pass, so one undeletable cache file does not prevent later evictions. Atomic cache
   temp-file writing and stale-temp recognition share the same infix and id-hex length;
   the recognizer test uses a filename produced by `AtomicFile`.
+- `BytesList::reader` borrows the list and is public. Each call reads the content from its
+  start, so hodd's REST backend sends a pack again after a lost reply or a redirect without
+  a copy of it in one piece. A read fills its buffer across the blobs, and
+  `BytesListReader::next_is` compares a read-back with them in place.
 - After a successful index load, `Repository::to_indexed_ids` evicts packs cached before
   the load that no index file names, as restic does. Live, delete-marked and recover-marked
   references all preserve cache entries. `OpenStatus` retains the disk cache for this

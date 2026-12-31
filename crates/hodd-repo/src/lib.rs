@@ -86,9 +86,9 @@ pub use jiff;
 pub use crate::{
     archiver::parent::ParentCounts,
     backend::{
-        BackendFile, BytesList, FILE_EXISTS, FILE_TOO_LARGE, FileSink, FileType, RANGE_PAST_END,
-        ReadBackend, ReadSource, ReadSourceEntry, ReadSourceError, ReadSourceOpen, WriteBackend,
-        check_at_most, existing_file_conflict, range_past_end, stored_name,
+        BackendFile, BytesList, BytesListReader, FILE_EXISTS, FILE_TOO_LARGE, FileSink, FileType,
+        RANGE_PAST_END, ReadBackend, ReadSource, ReadSourceEntry, ReadSourceError, ReadSourceOpen,
+        WriteBackend, check_at_most, existing_file_conflict, range_past_end, stored_name,
     },
     blob::{BlobType, DataId, packer::ArchiveCancellation, tree::TreeId},
     commands::{

@@ -322,13 +322,14 @@ impl LocalBackend {
         }
 
         let basename = RepoLayout::Local.filename(tpe, id);
-        let size = content.size();
+        let reader = content.reader();
+        let size = reader.left();
         let published = write_atomically(
             &parent,
             &basename,
             &filename,
-            content.clone().reader(),
-            Some(size.try_into().expect("size too large for u64")), // should not happen
+            reader,
+            Some(size),
             replace,
             // Logged, not reported to the repository's warning sink. After a failed write the
             // error is reported and stops the backup. After a successful one a name is left
@@ -434,7 +435,6 @@ impl WriteBackend for LocalBackend {
     /// # Errors
     ///
     /// * If the file could not be opened.
-    /// * If the length of the bytes could not be converted to u64.
     /// * If the length of the file could not be set.
     /// * If the bytes could not be written to the file.
     /// * If the OS Metadata could not be synced to disk.

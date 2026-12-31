@@ -872,7 +872,7 @@ impl Cache {
             &dir,
             &RepoLayout::Cache.filename(tpe, id),
             &filename,
-            content.clone().reader(),
+            content.reader(),
             None,
             true,
             Some(report_leftover(warnings)),

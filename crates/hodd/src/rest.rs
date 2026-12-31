@@ -40,7 +40,7 @@ use ureq::http::header::{
     HeaderName, HeaderValue, LOCATION, RANGE, RETRY_AFTER, TRANSFER_ENCODING,
 };
 use ureq::http::{Method, Request, Response, StatusCode, Uri};
-use ureq::{Agent, AsSendBody, Body, BodyReader};
+use ureq::{Agent, AsSendBody, Body, BodyReader, SendBody};
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -513,13 +513,14 @@ impl Endpoint {
     }
 
     /// Sends a request, with the credentials as long as redirects stay on the server they
-    /// are for (same scheme, host and port). `body` is `Some` for a POST, even if empty.
+    /// are for (same scheme, host and port). `body` is `Some` for a POST, even if empty, and
+    /// is read again from its start for every redirect.
     fn send(
         &self,
         method: &Method,
         url: &Url,
         header: Option<&(HeaderName, HeaderValue)>,
-        body: Option<&[u8]>,
+        body: Option<&BytesList>,
         redirects: Redirects,
     ) -> Result<Reply, RequestError> {
         let start = Instant::now();
@@ -540,7 +541,15 @@ impl Endpoint {
                 .saturating_sub(start.elapsed())
                 .max(MIN_REQUEST_TIMEOUT);
             let response = match body {
-                Some(body) => self.run(request(method, uri, header, body), authorized, left),
+                Some(body) => {
+                    let mut reader = body.reader();
+                    // ureq would send a reader without a stated length in chunked framing.
+                    let length = HeaderValue::from(reader.left());
+                    let body = SendBody::from_reader(&mut reader);
+                    let mut request = request(method, uri, header, body);
+                    _ = request.headers_mut().insert(CONTENT_LENGTH, length);
+                    self.run(request, authorized, left)
+                }
                 None => self.run(request(method, uri, header, ()), authorized, left),
             }
             .map_err(|e| RequestError::new(&url, Failure::Transport(e)))?;
@@ -1343,19 +1352,22 @@ fn read_listing(
 /// Compares a read-back body with `content` as it arrives, keeping at most one chunk:
 /// `true` if it differs (a differing chunk, one running past `content`'s end, or a clean
 /// end short of it). A body that breaks off or stalls is an error, since it proves nothing.
-fn body_differs(reply: &mut Reply, content: &[u8], timeout: Duration) -> Result<bool, Attempt> {
-    let mut body = BoundedBody::new(reply.body(), content.len() as u64, timeout);
-    let mut pos = 0;
+fn body_differs(
+    reply: &mut Reply,
+    content: &BytesList,
+    timeout: Duration,
+) -> Result<bool, Attempt> {
+    let mut expected = content.reader();
+    let mut body = BoundedBody::new(reply.body(), expected.left(), timeout);
     loop {
         let n = body.read_chunk().map_err(Attempt::Body)?;
         if n == 0 {
             body.check_deadline().map_err(Attempt::Body)?;
-            return Ok(pos != content.len());
+            return Ok(expected.left() != 0);
         }
-        if content.get(pos..pos + n) != Some(&body.chunk[..n]) {
+        if !expected.next_is(&body.chunk[..n]) {
             return Ok(true);
         }
-        pos += n;
         body.check_deadline().map_err(Attempt::Body)?;
     }
 }
@@ -1580,7 +1592,7 @@ impl RestBackend {
         tpe: FileType,
         id: &Id,
         url: &Url,
-        content: &Bytes,
+        content: &BytesList,
         redirects: Redirects,
     ) -> ReadBack {
         let stored = self.retry(|| {
@@ -1634,7 +1646,7 @@ impl RestBackend {
         &self,
         tpe: FileType,
         id: &Id,
-        content: &Bytes,
+        content: &BytesList,
         publication: Publication,
     ) -> RusticResult<()> {
         let url = self.url(tpe, id)?;
@@ -1909,7 +1921,13 @@ impl WriteBackend for RestBackend {
             .map_err(|e| RusticError::with_source(ErrorKind::Internal, "joining URL failed", e))?;
         self.retry(|| {
             self.endpoint
-                .send(&Method::POST, &url, None, Some(&[]), Redirects::Follow)?
+                .send(
+                    &Method::POST,
+                    &url,
+                    None,
+                    Some(&BytesList::default()),
+                    Redirects::Follow,
+                )?
                 .acknowledged()
         })
         .map_err(backoff_error)
@@ -1919,18 +1937,13 @@ impl WriteBackend for RestBackend {
     fn write_bytes(&self, file: BackendFile, id: &Id, content: BytesList) -> RusticResult<()> {
         let tpe = file.file_type();
         trace!("writing {tpe:?} {id}");
-        // In one piece, so a retry or a 307 or 308 redirect can send it again.
-        let mut body = Vec::with_capacity(content.size());
-        for b in content.slice() {
-            body.extend_from_slice(b);
-        }
-        self.publish(tpe, id, &Bytes::from(body), Publication::Bytes)
+        self.publish(tpe, id, &content, Publication::Bytes)
     }
 
     /// See [`RestBackend::publish`].
     fn write_new(&self, tpe: FileType, id: &Id, content: Bytes) -> RusticResult<()> {
         trace!("publishing {tpe:?} {id}");
-        self.publish(tpe, id, &content, Publication::New)
+        self.publish(tpe, id, &content.into(), Publication::New)
     }
 
     fn remove(&self, tpe: FileType, id: &Id) -> RusticResult<()> {
@@ -2205,12 +2218,19 @@ mod tests {
     }
 
     /// Chooses a reply from the request line. A missing reply closes the connection.
+    fn serve_with(
+        mut reply_to: impl FnMut(&str) -> Option<String> + Send + 'static,
+    ) -> (String, mpsc::Receiver<Vec<String>>) {
+        serve_requests(move |line, _| reply_to(line))
+    }
+
+    /// Chooses a reply from the request line and the body, as [`serve_with`].
     #[expect(
         clippy::disallowed_methods,
         reason = "test server thread: a thread that cannot start fails the test"
     )]
-    fn serve_with(
-        mut reply_to: impl FnMut(&str) -> Option<String> + Send + 'static,
+    fn serve_requests(
+        mut reply_to: impl FnMut(&str, Vec<u8>) -> Option<String> + Send + 'static,
     ) -> (String, mpsc::Receiver<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
         let addr = listener.local_addr().expect("the bound address");
@@ -2235,11 +2255,12 @@ mod tests {
                     .iter()
                     .find_map(|h| h.strip_prefix("content-length: "))
                     .map_or(0, |l| l.parse().expect("a numeric content-length"));
-                _ = std::io::copy(&mut reader.by_ref().take(len), &mut std::io::sink());
+                let mut body = Vec::new();
+                _ = reader.by_ref().take(len).read_to_end(&mut body);
                 let Some(request) = lines.first() else {
                     continue;
                 };
-                let reply = reply_to(request);
+                let reply = reply_to(request, body);
                 // Record the request before writing the reply or closing the connection,
                 // so callers can count requests as soon as the backend call returns.
                 _ = tx.send(lines);
@@ -3087,6 +3108,79 @@ mod tests {
         Ok(())
     }
 
+    /// Every attempt, redirect and read-back starts at the first byte of a pack in many
+    /// pieces, and each request states its length.
+    #[test]
+    fn a_pack_in_pieces_is_sent_and_compared_from_its_start_each_time() -> anyhow::Result<()> {
+        // Small and empty blobs, and one larger than ureq's and hodd's buffers.
+        let mut content = BytesList::default();
+        let mut flat = String::new();
+        for size in (0..300).chain([200_000, 0, 7, 0]) {
+            let blob: String = ('a'..='z').cycle().skip(size % 26).take(size).collect();
+            flat.push_str(&blob);
+            content.add(blob.into());
+        }
+        let whole = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n", flat.len());
+        let whole = format!("{whole}connection: close\r\n\r\n{flat}");
+        let broken_off = whole[..whole.len() - 1000].to_string();
+        let mut replies = [
+            None,
+            Some(redirect("307 Temporary Redirect", "/first")),
+            Some(redirect("308 Permanent Redirect", "/second")),
+            Some(response("403 Forbidden", "")),
+            Some(broken_off),
+            Some(whole),
+        ]
+        .into_iter();
+        let (sent, bodies) = mpsc::channel();
+        let (url, requests) = serve_requests(move |_, body| {
+            _ = sent.send(body);
+            replies.next().flatten()
+        });
+        let options = RestOptions {
+            retry: 1,
+            ..RestOptions::default()
+        };
+        let be = RestBackend::new(&RestTarget::new(&url, options)?, None)?.without_backoff();
+        be.write_bytes(BackendFile::Snapshot, &Id::default(), content)?;
+
+        let requests: Vec<_> = requests.try_iter().collect();
+        let stored = format!("/repo/snapshots/{}", Id::default().to_hex().as_str());
+        let lines: Vec<_> = requests.iter().map(|lines| lines[0].clone()).collect();
+        let expected = [
+            ("post", stored.as_str()),
+            ("post", &stored),
+            ("post", "/first"),
+            ("post", "/second"),
+            ("get", &stored),
+            ("get", &stored),
+        ];
+        assert_eq!(
+            lines,
+            expected.map(|(method, path)| format!("{method} {path} http/1.1"))
+        );
+        let bodies: Vec<_> = bodies.try_iter().collect();
+        for (request, body) in requests.iter().zip(&bodies).take(4) {
+            assert_eq!(
+                framing(request),
+                [format!("content-length: {}", flat.len())]
+            );
+            assert!(body == flat.as_bytes(), "{}", request[0]);
+        }
+
+        let (url, requests) = server("200 OK");
+        RestBackend::new(&RestTarget::new(&url, options)?, None)?.create()?;
+        assert_eq!(framing(&requests.try_recv()?), ["content-length: 0"]);
+        Ok(())
+    }
+
+    /// The headers that say where a request's body ends.
+    fn framing(request: &[String]) -> Vec<String> {
+        let names = ["content-length:", "transfer-encoding:"];
+        let framing = |line: &&String| names.iter().any(|name| line.starts_with(name));
+        request.iter().filter(framing).cloned().collect()
+    }
+
     #[test]
     #[expect(
         clippy::disallowed_methods,
@@ -3190,7 +3284,8 @@ mod tests {
     }
 
     /// Uploads packs to the pinned rest-server and reads them back, over HTTP and over TLS,
-    /// and prints the rates. Run it with a release build; it asserts only that it works.
+    /// and prints the rates and the peak memory of the uploads. Run it with a release build;
+    /// it asserts only that it works.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     #[ignore = "a measurement, run by hand"]
@@ -3218,13 +3313,22 @@ mod tests {
             #[allow(clippy::cast_precision_loss)]
             let total = (PACK * usize::from(PACKS)) as f64 / f64::from(1 << 20);
 
-            let start = Instant::now();
-            for n in 0..PACKS {
-                let mut content = BytesList::from(Vec::new());
-                content.add(pack.clone());
-                be.write_bytes(BackendFile::Snapshot, &id(n)?, content)?;
+            // Packs of large blobs, then of small ones.
+            let mut up = Vec::new();
+            for (first, blob) in [(0, 1 << 20), (PACKS, 4 << 10)] {
+                let start = Instant::now();
+                for n in first..first + PACKS {
+                    let mut content = BytesList::default();
+                    for at in (0..PACK).step_by(blob) {
+                        content.add(pack.slice(at..at + blob));
+                    }
+                    be.write_bytes(BackendFile::Snapshot, &id(n)?, content)?;
+                }
+                up.push(format!("{:.0}", total / start.elapsed().as_secs_f64()));
             }
-            let up = start.elapsed().as_secs_f64();
+            let status = std::fs::read_to_string("/proc/self/status")?;
+            let peak = status.lines().find(|line| line.starts_with("VmHWM:"));
+            eprintln!("after the uploads: {}", peak.unwrap_or_default());
 
             let start = Instant::now();
             for n in 0..PACKS {
@@ -3240,9 +3344,9 @@ mod tests {
             }
             let small = start.elapsed().as_secs_f64();
             eprintln!(
-                "SPEED {}: up {:.0} MiB/s, down {:.0} MiB/s, {:.0} us per 512-byte range",
+                "SPEED {}: up {} MiB/s, down {:.0} MiB/s, {:.0} us per 512-byte range",
                 url.split(':').next().unwrap_or_default(),
-                total / up,
+                up.join(" and "),
                 total / down,
                 small * 1e6 / f64::from(SMALL_READS)
             );
