@@ -10,29 +10,47 @@
 //!   signal; on Linux the direct child alone gets a parent-death `SIGKILL`.
 //!
 //! Neither covers work the child handed to a service, such as a SQL Server `BACKUP`.
+//!
+//! Looking a program up and starting it can block for as long as a share does not answer, so
+//! nobody waits for it outside [`ContainedChild::supervise`]: [`spawn`] returns with the start
+//! under way, and the bounds of the child's run cover it too.
+//!
+//! - Windows: a thread of its own creates the process suspended, and supervision resumes it,
+//!   after one more look at the deadline and the interrupt. A start that was given up never
+//!   runs any of its program. Its thread can stay behind in the system call, so the process
+//!   must then be ended without it ([`start_left_behind`]).
+//! - Linux: the forked child does all that can block (`linux`), and is killed like a running
+//!   one. Its program can still begin in the moment before the kill.
 
 #![allow(unsafe_code)]
 
 #[cfg(not(any(target_os = "linux", windows)))]
 compile_error!("hodd supports only Windows and Linux");
 
-use std::io;
-use std::path::Path;
-#[cfg(not(windows))]
-use std::process::Command;
+use std::ffi::OsString;
+use std::io::{self, PipeReader, PipeWriter};
+use std::path::PathBuf;
 use std::process::ExitStatus;
-#[cfg(not(windows))]
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout};
+#[cfg(target_os = "linux")]
+use std::process::{Child as StdChild, Command};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::deadline::{Cutoff, Deadline};
 use crate::interrupt;
 
+#[cfg(target_os = "linux")]
+mod linux;
+
+#[cfg(target_os = "linux")]
+use self::linux::{Child, Start};
 #[cfg(windows)]
 use self::win::{Child, Group};
+
+#[cfg(target_os = "linux")]
+type OwnedOs = std::os::fd::OwnedFd;
 #[cfg(windows)]
-use std::io::{PipeReader as ChildStdout, PipeReader as ChildStderr, PipeWriter as ChildStdin};
+type OwnedOs = std::os::windows::io::OwnedHandle;
 
 pub enum ChildStop {
     /// The supervision deadline passed; the bound that set it.
@@ -52,8 +70,9 @@ pub enum OnInterrupt {
     RunOn,
 }
 
-/// Proof that the direct child of a spawn is not running: it never started, or its exit
-/// was observed. Only this module constructs it, so holding one is evidence, not a flag.
+/// Proof that the direct child of a spawn runs no code, now or later: it never started, its
+/// exit was observed, or, on Windows, it was created suspended and given up without being
+/// resumed (which takes for granted that no other program resumes it). Only this module constructs it, so holding one is evidence, not a flag.
 /// It says nothing about descendants (on Unix they can leave the group), so a consumer
 /// that needs "no process of ours still reads" must also know the child starts none: the
 /// worker reads every shadow path itself and spawns nothing.
@@ -103,18 +122,86 @@ impl Reap {
 
 pub enum ChildOutcome {
     Exited(ExitStatus, ChildGone),
+    /// The program could not be started.
+    NotStarted(io::Error, Result<ChildGone, Unconfirmed>),
     Stopped {
         reason: ChildStop,
         gone: Result<ChildGone, Unconfirmed>,
+        /// The program was not seen to have started when the child was given up. On Linux it
+        /// can have begun in the moment before the kill.
+        starting: bool,
     },
 }
 
-/// A failed worker or hook spawn.
-pub struct SpawnError {
-    pub error: io::Error,
-    /// Whether a process from this spawn can still be running: none ever started, or
-    /// its exit was observed after the kill, or neither could be confirmed.
-    pub gone: Result<ChildGone, Unconfirmed>,
+/// Where a standard stream of a child goes.
+pub enum Stdio {
+    /// hodd's own.
+    #[cfg(target_os = "linux")]
+    Inherit,
+    Null,
+    /// A pipe, whose other end [`ContainedChild`] holds.
+    Piped,
+    Handle(OwnedOs),
+}
+
+impl<T: Into<OwnedOs>> From<T> for Stdio {
+    fn from(handle: T) -> Self {
+        Self::Handle(handle.into())
+    }
+}
+
+/// A program to start.
+pub struct Launch {
+    /// A path, or a name to look up in the `PATH` of `env`.
+    pub program: OsString,
+    pub args: Vec<OsString>,
+    /// The whole environment: the child inherits nothing else.
+    pub env: Vec<(OsString, OsString)>,
+    pub cwd: Option<PathBuf>,
+    pub stdin: Stdio,
+    pub stdout: Stdio,
+    pub stderr: Stdio,
+    /// Start a console program without hodd's console, so that a Ctrl-C or close event there
+    /// does not reach it by itself: hodd's supervision is the one stop path, and an
+    /// always-after hook can run on after an interrupt. GUI programs ignore this, and the
+    /// child can still attach to a console itself.
+    #[cfg(windows)]
+    pub no_console: bool,
+}
+
+impl Launch {
+    /// `program` without arguments, with exactly `env`, and no input or output.
+    pub fn new(program: OsString, env: Vec<(OsString, OsString)>) -> Self {
+        Self {
+            program,
+            args: Vec::new(),
+            env,
+            cwd: None,
+            stdin: Stdio::Null,
+            stdout: Stdio::Null,
+            stderr: Stdio::Null,
+            #[cfg(windows)]
+            no_console: false,
+        }
+    }
+}
+
+/// Begins to start `launch`'s program, contained with its descendants (module docs). Whether
+/// that works shows under supervision. An error means that there is no child.
+pub fn spawn(launch: Launch) -> io::Result<ContainedChild> {
+    #[cfg(target_os = "linux")]
+    return linux::spawn(launch);
+    #[cfg(windows)]
+    return win::spawn(launch);
+}
+
+/// Whether a thread that starts a child is still at it, so that the process must be ended with
+/// [`end_process`]. Only on Windows is there such a thread.
+pub fn start_left_behind() -> bool {
+    #[cfg(target_os = "linux")]
+    return false;
+    #[cfg(windows)]
+    return win::launchers_running();
 }
 
 /// A child and the group that holds it and its descendants. Owning both keeps the
@@ -125,81 +212,21 @@ pub struct ContainedChild {
     group: Group,
 }
 
-/// Spawns `cmd` with the child and its descendants contained (module docs).
-#[cfg(not(windows))]
-pub fn spawn_contained(cmd: &mut Command, reap: &Reap) -> Result<ContainedChild, SpawnError> {
-    prepare(cmd);
-    let spawn = cmd.spawn();
-    let child = spawn.map_err(|error| SpawnError {
-        error,
-        gone: Ok(ChildGone(())),
-    })?;
-    let group = Group::adopt(&child);
-    let mut child = child;
-    match group {
-        Ok(group) => Ok(ContainedChild { child, group }),
-        Err(error) => {
-            let gone = terminate_and_reap(&mut child, reap, None);
-            Err(SpawnError { error, gone })
-        }
-    }
-}
-
-// Only the Command-based path can fail adoption after a child has started.
-/// Starts `exe worker` with exactly `env` as its environment (the caller's allowlist).
-pub fn spawn_worker(
-    exe: &Path,
-    env: &[(std::ffi::OsString, std::ffi::OsString)],
-    #[cfg(not(windows))] reap: &Reap,
-) -> Result<ContainedChild, SpawnError> {
-    #[cfg(windows)]
-    {
-        win::spawn_worker(exe, env).map_err(|error| SpawnError {
-            error,
-            gone: Ok(ChildGone(())),
-        })
-    }
-    #[cfg(not(windows))]
-    {
-        use std::process::Stdio;
-        let mut cmd = Command::new(exe);
-        cmd.arg("worker")
-            .env_clear()
-            .envs(env.iter().map(|(key, value)| (key, value)))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        spawn_contained(&mut cmd, reap)
-    }
-}
-
-#[cfg(windows)]
-pub fn spawn_hook(
-    cmd: &std::process::Command,
-    stdout: &std::fs::File,
-    stderr: &std::fs::File,
-) -> Result<ContainedChild, SpawnError> {
-    win::spawn_hook(cmd, stdout, stderr).map_err(|error| SpawnError {
-        error,
-        gone: Ok(ChildGone(())),
-    })
-}
-
 impl ContainedChild {
-    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+    pub fn take_stdin(&mut self) -> Option<PipeWriter> {
         self.child.stdin.take()
     }
 
-    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+    pub fn take_stdout(&mut self) -> Option<PipeReader> {
         self.child.stdout.take()
     }
 
     /// The worker's stderr, which the supervisor relays into the log.
-    pub fn take_stderr(&mut self) -> Option<ChildStderr> {
+    pub fn take_stderr(&mut self) -> Option<PipeReader> {
         self.child.stderr.take()
     }
 
-    /// Kills the group, then the direct child, and waits for its exit within `reap`.
+    /// Kills the child and its group, and waits for the child's exit within `reap`.
     pub fn stop(self, reap: &Reap) -> Result<ChildGone, Unconfirmed> {
         self.stop_with_wait(reap, None)
     }
@@ -209,12 +236,25 @@ impl ContainedChild {
         reap: &Reap,
         watch: Option<&ProcessWait>,
     ) -> Result<ChildGone, Unconfirmed> {
-        self.group.kill();
+        // A start that has just finished leaves a process to end. One that has not is left to
+        // its thread, which ends what it still creates.
+        if !self.created().unwrap_or(false) {
+            return Ok(ChildGone(()));
+        }
+        self.kill();
         terminate_and_reap(&mut self.child, reap, watch)
     }
 
-    /// Waits for process exit, interrupt (per `on_interrupt`), output, or deadline.
-    /// The group is killed before collecting the exit status, while the Linux group
+    /// The child goes first: on Linux it may only now be making its group, and one that did so
+    /// after the group's kill could leave a descendant behind. Unreaped, it still pins the id.
+    fn kill(&mut self) {
+        // A concurrent exit can make this fail. Reaping confirms the exit.
+        _ = self.child.kill();
+        self.group.kill();
+    }
+
+    /// Waits for process exit, interrupt (per `on_interrupt`), output, or deadline, the start
+    /// included. The group is killed before collecting the exit status, while the Linux group
     /// id is still pinned.
     pub fn supervise(
         mut self,
@@ -224,36 +264,44 @@ impl ContainedChild {
         on_interrupt: OnInterrupt,
         mut drain: impl FnMut() -> io::Result<()>,
     ) -> ChildOutcome {
-        let watch = match ProcessWait::new(&self.child) {
-            Ok(watch) => watch,
-            Err(error) => {
-                return ChildOutcome::Stopped {
-                    reason: ChildStop::WaitFailed(error),
-                    gone: self.stop(reap),
-                };
-            }
-        };
+        // Set once there is a process.
+        let mut watch = None;
         let reason = loop {
             let drained = drain();
-            match exited_unreaped(&mut self.child) {
-                Ok(true) => {
-                    self.group.kill();
-                    // The exit was observed, so this returns at once. A failed wait loses
-                    // the status, not the observation: the child is still known dead.
-                    return match self.child.wait() {
-                        Ok(status) => ChildOutcome::Exited(status, ChildGone(())),
-                        Err(e) => ChildOutcome::Stopped {
-                            reason: ChildStop::WaitFailed(e),
-                            gone: Ok(ChildGone(())),
-                        },
-                    };
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    // The wait premise failed (on Unix, ECHILD: someone else reaped it),
-                    // so the group id may already name another group.
-                    self.group.disarm();
-                    break ChildStop::WaitFailed(e);
+            match self.created() {
+                Ok(true) if watch.is_none() => match ProcessWait::new(&self.child) {
+                    Ok(new) => watch = Some(new),
+                    Err(error) => break ChildStop::WaitFailed(error),
+                },
+                Ok(_) => {}
+                Err(error) => return ChildOutcome::NotStarted(error, self.stop(reap)),
+            }
+            if watch.is_some() {
+                match exited_unreaped(&mut self.child) {
+                    Ok(true) => {
+                        self.group.kill();
+                        // The exit was observed, so this returns at once. A failed wait loses
+                        // the status, not the observation: the child is still known dead.
+                        let status = self.child.wait();
+                        if let Some(error) = self.start_failure() {
+                            return ChildOutcome::NotStarted(error, Ok(ChildGone(())));
+                        }
+                        return match status {
+                            Ok(status) => ChildOutcome::Exited(status, ChildGone(())),
+                            Err(e) => ChildOutcome::Stopped {
+                                reason: ChildStop::WaitFailed(e),
+                                gone: Ok(ChildGone(())),
+                                starting: false,
+                            },
+                        };
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        // The wait premise failed (on Unix, ECHILD: someone else reaped it),
+                        // so the group id may already name another group.
+                        self.group.disarm();
+                        break ChildStop::WaitFailed(e);
+                    }
                 }
             }
             // A child stopped by an interrupt keeps its plain bound: a close is itself an
@@ -270,14 +318,106 @@ impl ContainedChild {
             if on_interrupt == OnInterrupt::Stop && interrupt::requested() {
                 break ChildStop::Interrupt;
             }
-            if let Err(error) = drained.and_then(|()| wait_ready(Some(&watch), output, remaining)) {
+            if let Err(error) = drained {
                 break ChildStop::WaitFailed(error);
+            }
+            // Only now, with the bounds just checked, may the program run.
+            if let Err(error) = self.resume() {
+                return ChildOutcome::NotStarted(error, self.stop_with_wait(reap, watch.as_ref()));
+            }
+            let waited = match &watch {
+                Some(watch) => wait_ready(Some(watch), output, remaining),
+                None => self.wait_created(output, remaining),
+            };
+            if let Err(error) = waited {
+                break ChildStop::WaitFailed(error);
+            }
+        };
+        let starting = match self.starting() {
+            Ok(starting) => starting,
+            // The child is ending by itself. As with an exit seen in the loop above, that goes
+            // before a stop at the same moment, and it says more.
+            Err(error) => {
+                return ChildOutcome::NotStarted(error, self.stop_with_wait(reap, watch.as_ref()));
             }
         };
         ChildOutcome::Stopped {
             reason,
-            gone: self.stop_with_wait(reap, Some(&watch)),
+            gone: self.stop_with_wait(reap, watch.as_ref()),
+            starting,
         }
+    }
+}
+
+/// The fork makes the process, and the child starts its program by itself.
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::unnecessary_wraps,
+    clippy::unused_self,
+    reason = "Windows has these steps"
+)]
+impl ContainedChild {
+    fn created(&mut self) -> io::Result<bool> {
+        Ok(true)
+    }
+
+    fn resume(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn wait_created(&self, output: Option<&Wake>, remaining: Duration) -> io::Result<()> {
+        wait_ready(None, output, remaining)
+    }
+
+    /// Whether the program has yet to start, or why it failed to.
+    fn starting(&self) -> io::Result<bool> {
+        match self.child.start() {
+            Start::Pending => Ok(true),
+            Start::Over => Ok(false),
+            Start::Failed(error) => Err(error),
+        }
+    }
+
+    /// Why the program of an exited child was never executed, if so.
+    fn start_failure(&self) -> Option<io::Error> {
+        match self.child.start() {
+            Start::Failed(error) => Some(error),
+            Start::Pending | Start::Over => None,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl ContainedChild {
+    /// Takes the process over from the thread that creates it. Whether there is one by now, or
+    /// why there will be none.
+    fn created(&mut self) -> io::Result<bool> {
+        if let Some(group) = self.child.receive()? {
+            self.group = group;
+        }
+        Ok(self.child.exists())
+    }
+
+    fn resume(&mut self) -> io::Result<()> {
+        self.child.resume()
+    }
+
+    fn wait_created(&self, output: Option<&Wake>, remaining: Duration) -> io::Result<()> {
+        wait_any(self.child.start_event(), output, remaining)
+    }
+
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "Linux can learn of a failure here"
+    )]
+    fn starting(&self) -> io::Result<bool> {
+        Ok(!self.child.resumed())
+    }
+
+    /// A failed creation ends the wait for it, so an exited child was started.
+    #[expect(clippy::unused_self, reason = "Linux learns it from the child")]
+    fn start_failure(&self) -> Option<io::Error> {
+        None
     }
 }
 
@@ -287,7 +427,7 @@ impl Drop for ContainedChild {
         // Stop and supervision disarm the group before reaping. On an early drop,
         // check that the leader is still waitable before signalling its group.
         if self.group.pgid.is_some() && exited_unreaped(&mut self.child).is_ok() {
-            self.group.kill();
+            self.kill();
             _ = self.child.try_wait();
         }
     }
@@ -573,7 +713,7 @@ pub fn run_graceful(cmd: &mut Command) -> io::Result<ExitStatus> {
 
 /// Blocks until the child exits, leaving it unreaped.
 #[cfg(target_os = "linux")]
-fn wait_unreaped(child: &Child) -> io::Result<()> {
+fn wait_unreaped(child: &StdChild) -> io::Result<()> {
     loop {
         // SAFETY: zeroed siginfo is a valid out-buffer.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -674,8 +814,7 @@ struct ProcessWait(std::os::windows::io::OwnedHandle);
 #[cfg(windows)]
 impl ProcessWait {
     fn new(child: &Child) -> io::Result<Self> {
-        use std::os::windows::io::AsHandle;
-        child.as_handle().try_clone_to_owned().map(Self)
+        child.process()?.try_clone().map(Self)
     }
 }
 
@@ -739,9 +878,19 @@ fn wait_ready(
     output: Option<&Wake>,
     remaining: Duration,
 ) -> io::Result<()> {
+    wait_any(child.map(|child| &child.0), output, remaining)
+}
+
+/// [`wait_ready`] with whatever stands for the child: its process, or the event of its start.
+#[cfg(windows)]
+fn wait_any(
+    child: Option<&std::os::windows::io::OwnedHandle>,
+    output: Option<&Wake>,
+    remaining: Duration,
+) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     let handles = [
-        child.map(|child| child.0.as_raw_handle()),
+        child.map(AsRawHandle::as_raw_handle),
         INTERRUPT_WAKE.get().map(|wake| wake.0.as_raw_handle()),
         output.map(|wake| wake.0.as_raw_handle()),
     ];
@@ -769,33 +918,6 @@ fn wait_handles(
         return Err(io::Error::last_os_error());
     }
     Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn prepare(cmd: &mut Command) {
-    use std::os::unix::process::CommandExt;
-    cmd.process_group(0);
-    // Linux: the child gets SIGKILL when the spawning thread dies, so a supervisor hard
-    // stop (a second SIGINT/SIGTERM, `_exit(130)`) does not orphan a worker that could
-    // publish after the next run reconciled it. The spawning thread is the supervisor's
-    // main thread, which lives for the whole supervision. Only the direct child: hook
-    // descendants and setuid executables (which clear the setting) can survive.
-    // SAFETY: getpid is a plain syscall, taken before the fork.
-    let parent = unsafe { libc::getpid() };
-    // SAFETY: the closure only makes async-signal-safe syscalls.
-    unsafe {
-        cmd.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // The parent may have died before prctl took effect.
-            if libc::getppid() != parent {
-                // No allocation after fork: a raw errno, ESRCH for "parent gone".
-                return Err(io::Error::from_raw_os_error(libc::ESRCH));
-            }
-            Ok(())
-        });
-    }
 }
 
 /// Whether the child has exited, without reaping it: until it is reaped its pid pins the
@@ -836,11 +958,6 @@ struct Group {
 
 #[cfg(target_os = "linux")]
 impl Group {
-    fn adopt(child: &Child) -> io::Result<Self> {
-        let pgid = libc::pid_t::try_from(child.id()).map_err(io::Error::other)?;
-        Ok(Self { pgid: Some(pgid) })
-    }
-
     /// Only called while the leader is unreaped, so the id is still this group's.
     fn kill(&mut self) {
         let Some(pgid) = self.pgid.take() else {
@@ -866,7 +983,6 @@ mod tests {
     use std::io::Read;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
-    use std::process::Stdio;
 
     use super::*;
 
@@ -875,15 +991,12 @@ mod tests {
         let (mut reader, writer) = UnixStream::pair().unwrap();
         let timeout = Duration::from_secs(5);
         reader.set_read_timeout(Some(timeout)).unwrap();
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "sh -c 'printf x; exec sleep 30' & wait"])
-            .stdout(Stdio::from(OwnedFd::from(writer)));
-        let reap = Reap {
-            bound: timeout,
-            ceiling: Deadline::after(Instant::now(), timeout),
-        };
-        let child = spawn_contained(&mut cmd, &reap).unwrap_or_else(|e| panic!("{}", e.error));
-        drop(cmd);
+        let mut launch = Launch::new("sh".into(), std::env::vars_os().collect());
+        launch.args = ["-c", "sh -c 'printf x; exec sleep 30' & wait"]
+            .map(Into::into)
+            .into();
+        launch.stdout = OwnedFd::from(writer).into();
+        let child = spawn(launch).unwrap();
 
         // The descendant writes the marker and keeps stdout open during sleep.
         let mut marker = [0];
@@ -1026,14 +1139,18 @@ mod win {
     //! Unproven until run on Windows.
 
     use std::ffi::{OsStr, OsString, c_void};
-    use std::fs::File;
+    use std::fs::OpenOptions;
     use std::io::{self, PipeReader, PipeWriter};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::os::windows::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, ExitStatus};
-    use std::ptr::{null, null_mut};
+    use std::process::ExitStatus;
+    use std::ptr::{self, null_mut};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::{self, Receiver, TryRecvError};
+    use std::sync::{Arc, Weak};
+    use std::thread;
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_NOT_ALL_ASSIGNED, GetLastError,
@@ -1051,31 +1168,144 @@ mod win {
         GetSystemDirectoryW, GetWindowsDirectoryW,
     };
     use windows_sys::Win32::System::Threading::{
-        CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
         DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
         GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, OpenProcessToken,
         PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_CREATION_FLAGS,
-        PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
+        PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
         UpdateProcThreadAttribute, WaitForSingleObject,
     };
 
+    use super::{Launch, Stdio, Wake};
+    use crate::step::NotifyOnDrop;
+
     pub(super) struct Child {
-        process: OwnedHandle,
+        state: State,
         pub(super) stdin: Option<PipeWriter>,
         pub(super) stdout: Option<PipeReader>,
         pub(super) stderr: Option<PipeReader>,
     }
 
-    impl AsHandle for Child {
-        fn as_handle(&self) -> BorrowedHandle<'_> {
-            self.process.as_handle()
+    enum State {
+        Starting(Starting),
+        Created {
+            process: OwnedHandle,
+            /// The suspended first thread, until it is resumed.
+            thread: Option<OwnedHandle>,
+        },
+        /// No process was created.
+        Failed,
+    }
+
+    /// The thread that creates the process. Dropping this gives the start up: a result that is
+    /// here by then goes with the receiver, and one that comes later with the failed send. Both
+    /// close the job, which ends the suspended process.
+    struct Starting {
+        result: Receiver<io::Result<Created>>,
+        /// Signalled when the result is here, or the thread gone without one.
+        ended: Arc<Wake>,
+        /// Tells the thread, when dropped, that nobody wants the process any more.
+        _wanted: Arc<()>,
+    }
+
+    /// A process that has not run yet, in its job.
+    struct Created {
+        process: OwnedHandle,
+        thread: OwnedHandle,
+        group: Group,
+    }
+
+    /// The threads that start a process and have not ended.
+    static LAUNCHERS: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn launchers_running() -> bool {
+        LAUNCHERS.load(Ordering::SeqCst) > 0
+    }
+
+    struct Launcher;
+
+    impl Launcher {
+        fn enter() -> Self {
+            LAUNCHERS.fetch_add(1, Ordering::SeqCst);
+            Self
+        }
+    }
+
+    impl Drop for Launcher {
+        fn drop(&mut self) {
+            LAUNCHERS.fetch_sub(1, Ordering::SeqCst);
         }
     }
 
     impl Child {
+        /// Takes the result of the start if it is here, and returns the job of the new process.
+        pub(super) fn receive(&mut self) -> io::Result<Option<Group>> {
+            let State::Starting(starting) = &self.state else {
+                return Ok(None);
+            };
+            let result = match starting.result.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return Ok(None),
+                Err(TryRecvError::Disconnected) => Err(io::Error::other(
+                    "the thread that starts it ended without a result",
+                )),
+            };
+            self.state = State::Failed;
+            let Created {
+                process,
+                thread,
+                group,
+            } = result?;
+            self.state = State::Created {
+                process,
+                thread: Some(thread),
+            };
+            Ok(Some(group))
+        }
+
+        pub(super) fn exists(&self) -> bool {
+            matches!(self.state, State::Created { .. })
+        }
+
+        pub(super) fn resumed(&self) -> bool {
+            matches!(self.state, State::Created { thread: None, .. })
+        }
+
+        pub(super) fn start_event(&self) -> Option<&OwnedHandle> {
+            match &self.state {
+                State::Starting(starting) => Some(&starting.ended.0),
+                State::Created { .. } | State::Failed => None,
+            }
+        }
+
+        /// Lets a new process run. Without one, or with one that runs, does nothing.
+        pub(super) fn resume(&mut self) -> io::Result<()> {
+            let State::Created { thread, .. } = &mut self.state else {
+                return Ok(());
+            };
+            let Some(suspended) = thread else {
+                return Ok(());
+            };
+            // Any count is fine: another program, such as a virus scanner, can have suspended
+            // the thread as well, and supervision bounds how long that lasts.
+            // SAFETY: live thread handle from the process creation, which allows this.
+            if unsafe { ResumeThread(suspended.as_raw_handle()) } == u32::MAX {
+                return Err(io::Error::last_os_error());
+            }
+            *thread = None;
+            Ok(())
+        }
+
+        pub(super) fn process(&self) -> io::Result<&OwnedHandle> {
+            match &self.state {
+                State::Created { process, .. } => Ok(process),
+                State::Starting(_) | State::Failed => Err(io::Error::other("no process yet")),
+            }
+        }
+
         pub(super) fn kill(&mut self) -> io::Result<()> {
             // SAFETY: live process handle. The caller confirms exit independently.
-            if unsafe { TerminateProcess(self.process.as_raw_handle(), 1) } == 0 {
+            if unsafe { TerminateProcess(self.process()?.as_raw_handle(), 1) } == 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
@@ -1091,7 +1321,7 @@ mod win {
         }
 
         fn wait_for_exit(&self, timeout: u32) -> io::Result<Option<ExitStatus>> {
-            let process = self.process.as_raw_handle();
+            let process = self.process()?.as_raw_handle();
             // SAFETY: live process handle with synchronize access.
             match unsafe { WaitForSingleObject(process, timeout) } {
                 WAIT_OBJECT_0 => {
@@ -1148,70 +1378,94 @@ mod win {
         Ok(unsafe { OwnedHandle::from_raw_handle(copy) })
     }
 
-    pub(super) fn spawn_worker(
-        exe: &Path,
-        env: &[(OsString, OsString)],
-    ) -> io::Result<super::ContainedChild> {
-        let application = wide_string(exe.as_os_str())?;
-        let command = command_line(exe.as_os_str(), [OsStr::new("worker")])?;
-        let environment = environment_block(
-            env.iter()
-                .map(|(key, value)| (key.as_os_str(), value.as_os_str())),
-        )?;
-        // The supervisor uses separate threads for the job and output, so neither
-        // stream needs overlapped I/O.
-        let (stdin_read, stdin) = io::pipe()?;
-        let (stdout, stdout_write) = io::pipe()?;
-        let (stderr, stderr_write) = io::pipe()?;
-        let mut child = spawn_in_job(
-            &application,
-            command,
-            Some(&environment),
-            None,
-            [
-                stdin_read.as_raw_handle(),
-                stdout_write.as_raw_handle(),
-                stderr_write.as_raw_handle(),
-            ],
-            // The worker shares the console and dies with its default handling.
-            0,
-        )
-        .map_err(|error| {
-            io::Error::new(error.kind(), format!("creating worker in its job: {error}"))
-        })?;
-        child.child.stdin = Some(stdin);
-        child.child.stdout = Some(stdout);
-        child.child.stderr = Some(stderr);
-        Ok(child)
+    fn null() -> io::Result<OwnedHandle> {
+        let null = OpenOptions::new().read(true).write(true).open(r"\\.\NUL")?;
+        Ok(null.into())
     }
 
-    pub(super) fn spawn_hook(
-        cmd: &Command,
-        stdout: &File,
-        stderr: &File,
-    ) -> io::Result<super::ContainedChild> {
-        let (application, command) = hook_command_line(cmd)?;
+    /// The child's end of an output and, if it is a pipe, hodd's. The supervisor reads the
+    /// worker's from threads, so no pipe needs overlapped I/O.
+    fn output(stdio: Stdio) -> io::Result<(OwnedHandle, Option<PipeReader>)> {
+        Ok(match stdio {
+            Stdio::Null => (null()?, None),
+            Stdio::Piped => {
+                let (read, write) = io::pipe()?;
+                (write.into(), Some(read))
+            }
+            Stdio::Handle(handle) => (handle, None),
+        })
+    }
+
+    /// Begins to create the process on a thread of its own.
+    pub(super) fn spawn(mut launch: Launch) -> io::Result<super::ContainedChild> {
+        let (child_stdin, stdin) = match std::mem::replace(&mut launch.stdin, Stdio::Null) {
+            Stdio::Null => (null()?, None),
+            Stdio::Piped => {
+                let (read, write) = io::pipe()?;
+                (read.into(), Some(write))
+            }
+            Stdio::Handle(handle) => (handle, None),
+        };
+        let (child_stdout, stdout) = output(std::mem::replace(&mut launch.stdout, Stdio::Null))?;
+        let (child_stderr, stderr) = output(std::mem::replace(&mut launch.stderr, Stdio::Null))?;
+        let inputs = (launch, [child_stdin, child_stdout, child_stderr]);
+        let (tx, result) = mpsc::sync_channel(1);
+        let ended = Arc::new(Wake::new()?);
+        let notify = NotifyOnDrop(Arc::clone(&ended));
+        let wanted = Arc::new(());
+        let still_wanted = Arc::downgrade(&wanted);
+        let launcher = Launcher::enter();
+        thread::Builder::new().spawn(move || {
+            // Locals drop in reverse order: the sender, then the wake, then the inputs, whose
+            // closing must hold up nobody, and last the count, which covers all of it.
+            let _launcher = launcher;
+            let inputs = inputs;
+            let _notify = notify;
+            let tx = tx;
+            // Without a receiver the process goes with the error.
+            _ = tx.send(create(&inputs.0, &inputs.1, &still_wanted));
+        })?;
+        Ok(super::ContainedChild {
+            child: Child {
+                state: State::Starting(Starting {
+                    result,
+                    ended,
+                    _wanted: wanted,
+                }),
+                stdin,
+                stdout,
+                stderr,
+            },
+            group: Group(None),
+        })
+    }
+
+    /// Looks the program up and creates its process, suspended.
+    fn create(launch: &Launch, stdio: &[OwnedHandle; 3], wanted: &Weak<()>) -> io::Result<Created> {
+        let (application, command) = program_command_line(launch)?;
         let environment = environment_block(
-            cmd.get_envs()
-                .filter_map(|(key, value)| value.map(|value| (key, value))),
+            launch
+                .env
+                .iter()
+                .map(|(key, value)| (key.as_os_str(), value.as_os_str())),
         )?;
-        let cwd = cmd.get_current_dir().map(user_path).transpose()?;
-        let stdin = File::open(r"\\.\NUL")?;
-        // A console hook starts without hodd's console, so a Ctrl-C or close event on it
-        // does not reach the hook by itself: hodd's supervision is the one stop path, and
-        // an always-after hook can run on after an interrupt. GUI programs ignore the
-        // flag, and a hook can still attach to a console itself.
-        spawn_in_job(
+        let cwd = launch.cwd.as_deref().map(user_path).transpose()?;
+        // The lookup may have taken until long after the start was given up.
+        if wanted.strong_count() == 0 {
+            return Err(io::Error::other("the start was given up"));
+        }
+        let extra_flags = if launch.no_console {
+            CREATE_NO_WINDOW
+        } else {
+            0
+        };
+        create_in_job(
             &application,
             command,
-            Some(&environment),
+            &environment,
             cwd.as_deref(),
-            [
-                stdin.as_raw_handle(),
-                stdout.as_raw_handle(),
-                stderr.as_raw_handle(),
-            ],
-            CREATE_NO_WINDOW,
+            stdio,
+            extra_flags,
         )
     }
 
@@ -1282,9 +1536,9 @@ mod win {
         }
     }
 
-    fn resolve_hook_program(cmd: &Command) -> io::Result<PathBuf> {
-        let program = Path::new(cmd.get_program());
-        let name = cmd.get_program().as_encoded_bytes();
+    fn resolve_program(launch: &Launch) -> io::Result<PathBuf> {
+        let program = Path::new(&launch.program);
+        let name = launch.program.as_encoded_bytes();
         if name.is_empty() || name.ends_with(b"/") || name.ends_with(b"\\") {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1309,12 +1563,13 @@ mod win {
             return std::path::absolute(program);
         }
 
-        // Match Command's lookup order. The hook's allowlisted PATH is normally
+        // Match std's Command's lookup order. The hook's allowlisted PATH is normally
         // the parent PATH, but it is searched before the application directory.
-        let child_path = cmd
-            .get_envs()
+        let child_path = launch
+            .env
+            .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
-            .and_then(|(_, value)| value);
+            .map(|(_, value)| value);
         let parent_path = std::env::var_os("PATH");
         let app_dir = std::env::current_exe()
             .ok()
@@ -1342,28 +1597,25 @@ mod win {
             .and_then(std::path::absolute)
     }
 
-    fn hook_command_line(cmd: &Command) -> io::Result<(Vec<u16>, Vec<u16>)> {
-        let program = resolve_hook_program(cmd)?;
+    fn program_command_line(launch: &Launch) -> io::Result<(Vec<u16>, Vec<u16>)> {
+        let program = resolve_program(launch)?;
         let application = user_path(&program)?;
         if program
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
         {
             let shell = system_directory(GetSystemDirectoryW)?.join("cmd.exe");
-            return Ok((user_path(&shell)?, batch_command_line(&application, cmd)?));
+            return Ok((
+                user_path(&shell)?,
+                batch_command_line(&application, &launch.args)?,
+            ));
         }
-        Ok((
-            application,
-            command_line(cmd.get_program(), cmd.get_args())?,
-        ))
+        Ok((application, command_line(&launch.program, &launch.args)?))
     }
 
     // Match Command's native argv quoting. Backslashes are special only before
     // a double quote, including the closing quote added around an argument.
-    fn command_line<'a>(
-        program: &OsStr,
-        args: impl IntoIterator<Item = &'a OsStr>,
-    ) -> io::Result<Vec<u16>> {
+    fn command_line(program: &OsStr, args: &[OsString]) -> io::Result<Vec<u16>> {
         const QUOTE: u16 = b'"' as u16;
         const SLASH: u16 = b'\\' as u16;
         let mut command = vec![QUOTE];
@@ -1403,7 +1655,7 @@ mod win {
 
     // Command also accepts batch files as the program. Keep its cmd.exe
     // switches and escaping for those hooks, separate from native argv quoting.
-    fn batch_command_line(script: &[u16], cmd: &Command) -> io::Result<Vec<u16>> {
+    fn batch_command_line(script: &[u16], args: &[OsString]) -> io::Result<Vec<u16>> {
         const QUOTE: u16 = b'"' as u16;
         const SLASH: u16 = b'\\' as u16;
         let script = script.strip_suffix(&[0]).unwrap_or(script);
@@ -1418,7 +1670,7 @@ mod win {
         let mut line: Vec<u16> = "cmd.exe /e:ON /v:OFF /d /c \"\"".encode_utf16().collect();
         line.extend_from_slice(script);
         line.push(QUOTE);
-        for arg in cmd.get_args() {
+        for arg in args {
             let bytes = arg.as_encoded_bytes();
             if bytes.iter().any(|b| matches!(b, 0 | b'\r' | b'\n')) {
                 return Err(invalid("invalid batch script argument"));
@@ -1463,25 +1715,25 @@ mod win {
         Ok(line)
     }
 
-    fn spawn_in_job(
+    fn create_in_job(
         application: &[u16],
         mut command: Vec<u16>,
-        environment: Option<&[u16]>,
+        environment: &[u16],
         cwd: Option<&[u16]>,
-        stdio: [HANDLE; 3],
+        stdio: &[OwnedHandle; 3],
         extra_flags: PROCESS_CREATION_FLAGS,
-    ) -> io::Result<super::ContainedChild> {
-        let group = create_job()?;
-        let jobs = [group.job];
+    ) -> io::Result<Created> {
+        let job = create_job()?;
+        let jobs = [job.as_raw_handle()];
         // No spawn lock: the handle list below keeps every spawn through here from
         // inheriting another's duplicates. A spawn elsewhere in the process that asks
         // for unrestricted inheritance (std's Command) while these duplicates exist
         // could still pick them up; a lock here would not stop that either, since
         // std takes its own. Spawns that must not leak go through this function.
         let [stdin, stdout, stderr] = stdio;
-        let child_stdin = inheritable(stdin)?;
-        let child_stdout = inheritable(stdout)?;
-        let child_stderr = inheritable(stderr)?;
+        let child_stdin = inheritable(stdin.as_raw_handle())?;
+        let child_stdout = inheritable(stdout.as_raw_handle())?;
+        let child_stderr = inheritable(stderr.as_raw_handle())?;
         let handles = [
             child_stdin.as_raw_handle(),
             child_stdout.as_raw_handle(),
@@ -1547,18 +1799,21 @@ mod win {
         startup.lpAttributeList = attributes.as_mut_ptr();
         let mut process = PROCESS_INFORMATION::default();
         // SAFETY: the strings are NUL-terminated, command is writable, and all
-        // attribute and stdio handles are live. Null environment and cwd inherit
-        // those of the supervisor. The handle list limits inheritance to stdio.
+        // attribute and stdio handles are live. A null cwd inherits that of the
+        // supervisor. The handle list limits inheritance to stdio.
         if unsafe {
             CreateProcessW(
                 application.as_ptr(),
                 command.as_mut_ptr(),
-                null(),
-                null(),
+                ptr::null(),
+                ptr::null(),
                 1,
-                CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | extra_flags,
-                environment.map_or(null(), |block| block.as_ptr().cast()),
-                cwd.map_or(null(), <[u16]>::as_ptr),
+                CREATE_SUSPENDED
+                    | CREATE_UNICODE_ENVIRONMENT
+                    | EXTENDED_STARTUPINFO_PRESENT
+                    | extra_flags,
+                environment.as_ptr().cast(),
+                cwd.map_or(ptr::null(), <[u16]>::as_ptr),
                 (&raw const startup).cast(),
                 &raw mut process,
             )
@@ -1567,54 +1822,41 @@ mod win {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: successful process creation returns two fresh owned handles.
-        let (process, _thread) = unsafe {
+        let (process, thread) = unsafe {
             (
                 OwnedHandle::from_raw_handle(process.hProcess),
                 OwnedHandle::from_raw_handle(process.hThread),
             )
         };
-        Ok(super::ContainedChild {
-            child: Child {
-                process,
-                stdin: None,
-                stdout: None,
-                stderr: None,
-            },
-            group,
+        Ok(Created {
+            process,
+            thread,
+            group: Group(Some(job)),
         })
     }
 
-    /// The child's kill-on-close job. Closing the handle kills every process in it.
-    pub(super) struct Group {
-        job: HANDLE,
-    }
-
-    impl Drop for Group {
-        fn drop(&mut self) {
-            self.kill();
-        }
-    }
+    /// The child's kill-on-close job, once there is one. Closing its only handle, also by
+    /// dropping this, kills every process in it.
+    pub(super) struct Group(Option<OwnedHandle>);
 
     impl Group {
         pub(super) fn kill(&mut self) {
-            if !self.job.is_null() {
-                // SAFETY: the job handle is owned and closed once. Closing terminates the job.
-                unsafe { CloseHandle(self.job) };
-                self.job = std::ptr::null_mut();
-            }
+            drop(self.0.take());
         }
 
         /// The job handle names the group, so there is nothing to go stale.
+        #[expect(clippy::unused_self, reason = "the Linux group id does go stale")]
         pub(super) fn disarm(&mut self) {}
     }
 
-    fn create_job() -> std::io::Result<Group> {
+    fn create_job() -> io::Result<OwnedHandle> {
         // SAFETY: default security (not inheritable), unnamed.
         let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if job.is_null() {
             return Err(std::io::Error::last_os_error());
         }
-        let guard = Group { job };
+        // SAFETY: the fresh handle is owned.
+        let job = unsafe { OwnedHandle::from_raw_handle(job) };
         // SAFETY: zeroed POD, then the one flag we need.
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -1623,7 +1865,7 @@ mod win {
         // SAFETY: `info` is the structure for this information class.
         let ok = unsafe {
             SetInformationJobObject(
-                job,
+                job.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
                 (&raw const info).cast::<c_void>(),
                 size,
@@ -1632,7 +1874,7 @@ mod win {
         if ok == 0 {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(guard)
+        Ok(job)
     }
 
     /// Enables the named privileges (`SeBackupPrivilege`, ...) in the process token.

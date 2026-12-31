@@ -2211,6 +2211,141 @@ fn interrupt_does_not_stop_a_running_cleanup_hook() -> Result<()> {
     Ok(())
 }
 
+/// A hook program that cannot be opened, as on a share that does not answer: the start of the
+/// hook waits in `execve` until the lease is given back, or the system breaks it (after 45
+/// seconds by default).
+#[cfg(target_os = "linux")]
+struct HeldProgram(fs::File);
+
+#[cfg(target_os = "linux")]
+impl HeldProgram {
+    fn new(path: &Path, script: &str) -> Result<Self> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::write(path, format!("#!/bin/sh\n{script}\n"))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        let file = fs::File::open(path)?;
+        // The notice of the waiting open, a SIGIO, would end this process by default. The
+        // runner gives each test a process of its own.
+        // SAFETY: plain syscalls on a live descriptor.
+        let ok = unsafe {
+            libc::signal(libc::SIGIO, libc::SIG_IGN) != libc::SIG_ERR
+                && libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK) == 0
+        };
+        anyhow::ensure!(ok, "taking a lease: {}", std::io::Error::last_os_error());
+        Ok(Self(file))
+    }
+
+    /// Waits until something is held.
+    fn wait_for_a_start(&self) {
+        use std::os::fd::AsRawFd;
+
+        let started = std::time::Instant::now();
+        loop {
+            // SAFETY: plain syscall on a live descriptor.
+            let lease = unsafe { libc::fcntl(self.0.as_raw_fd(), libc::F_GETLEASE) };
+            assert!(lease >= 0, "{}", std::io::Error::last_os_error());
+            if lease != libc::F_WRLCK {
+                break;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(30),
+                "nothing opened the hook program"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
+/// SIGINT while a before-snapshot hook is being started: the hook never runs, the cleanup hook
+/// does, and status is written.
+#[cfg(target_os = "linux")]
+#[test]
+fn interrupt_does_not_wait_for_the_start_of_a_hook() -> Result<()> {
+    let e = Env::initialized()?;
+    let program = e.path("held");
+    let ran = e.path("ran");
+    let cleanup = e.path("cleanup-result");
+    let held = HeldProgram::new(&program, &format!("touch {}", shell_path(&ran)))?;
+    let hook = format!(
+        "[[hook]]\nname = \"held\"\nwhen = \"before-snapshot\"\ntimeout = \"9m\"\ncommand = [{}]\n",
+        config_path(&program)
+    );
+    e.write_config("off", &(hook + &record_result_hook(&cleanup)))?;
+    let child = hodd_command()
+        .args(["backup", "--config"])
+        .arg(e.config())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    held.wait_for_a_start();
+    let k = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()?;
+    assert!(k.success());
+    let (code, log) = finish_without_waiting_for(child, "the start of a hook")?;
+    drop(held);
+    assert_eq!(code, Some(130), "{log}");
+    let s = e.status()?;
+    assert_eq!(s["exit_code"], 130);
+    assert_eq!(s["commit"], "not");
+    let error = s["hooks"][0]["error"].as_str().context("no hook error")?;
+    assert!(error.starts_with("interrupted while starting"), "{s}");
+    assert_eq!(fs::read_to_string(cleanup)?, "interrupted");
+    assert!(!ran.exists(), "a hook that was given up ran");
+    Ok(())
+}
+
+/// An always-after hook that cannot be started takes its own timeout, not the run's status.
+/// An interrupt does not give its start up: the next one, let go after it, still runs.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cleanup_hook_that_cannot_start_ends_at_its_timeout() -> Result<()> {
+    let e = Env::initialized()?;
+    let [stuck, late] = ["stuck", "late"].map(|name| e.path(name));
+    let [stuck_ran, late_ran] = ["stuck-ran", "late-ran"].map(|name| e.path(name));
+    let held_stuck = HeldProgram::new(&stuck, &format!("touch {}", shell_path(&stuck_ran)))?;
+    let held_late = HeldProgram::new(&late, &format!("touch {}", shell_path(&late_ran)))?;
+    let hook = |name: &str, timeout: &str, program: &Path| {
+        format!(
+            "[[hook]]\nname = \"{name}\"\nwhen = \"always-after\"\ntimeout = \"{timeout}\"\ncommand = [{}]\n",
+            config_path(program)
+        )
+    };
+    e.write_config(
+        "off",
+        &(hook("stuck", "1s", &stuck) + &hook("late", "9m", &late)),
+    )?;
+    let child = hodd_command()
+        .args(["backup", "--config"])
+        .arg(e.config())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    held_late.wait_for_a_start();
+    let k = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()?;
+    assert!(k.success());
+    // Give the supervisor time to act on the signal, if it wrongly does.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    drop(held_late);
+    let (code, log) = finish_without_waiting_for(child, "the start of a cleanup hook")?;
+    drop(held_stuck);
+    assert_eq!(code, Some(0), "{log}");
+    let s = e.status()?;
+    assert_eq!(s["commit"], "committed");
+    assert_eq!(s["hooks"][0]["ok"], false);
+    let error = s["hooks"][0]["error"].as_str().context("no hook error")?;
+    assert!(
+        error.starts_with("timed out at its own limit") && error.contains("while starting"),
+        "{s}"
+    );
+    assert_eq!(s["hooks"][1]["ok"], true, "{s}");
+    assert!(late_ran.exists());
+    assert!(!stuck_ran.exists(), "a hook that was given up ran");
+    Ok(())
+}
+
 /// A parent root that cannot be read makes the backup read every file, so status names it
 /// even if the run is then stopped before the worker's result.
 #[cfg(feature = "test-seams")]

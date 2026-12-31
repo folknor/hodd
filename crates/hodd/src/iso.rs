@@ -11,13 +11,15 @@ use std::fs::{self, DirBuilder, File, Permissions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::deadline::Deadline;
-use crate::platform::{self, ChildOutcome, ChildStop, ContainedChild, OnInterrupt, Reap};
+use crate::platform::{
+    self, ChildOutcome, ChildStop, ContainedChild, Launch, OnInterrupt, Reap, Stdio,
+};
 use crate::{exit::Exit, interrupt, run_id::RunId};
 
 /// The rescue system receives a copy of this file, so capture-only settings are guarded.
@@ -225,10 +227,17 @@ fn publish(iso: &Path, parent: &Path, target: &Path) -> Result<Exit> {
     Ok(Exit::Ok)
 }
 
-fn reader(iso: &Path) -> Command {
-    let mut cmd = Command::new("xorriso");
+/// `name` with hodd's environment and stderr.
+fn launch(name: &str) -> Launch {
+    let mut launch = Launch::new(name.into(), std::env::vars_os().collect());
+    launch.stderr = Stdio::Inherit;
+    launch
+}
+
+fn reader(iso: &Path, args: &[&str]) -> Launch {
+    let mut launch = launch("xorriso");
     // ReaR locates the recovery medium by filesystem label.
-    cmd.args([
+    launch.args = [
         "-no_rc",
         "-report_about",
         "WARNING",
@@ -236,10 +245,12 @@ fn reader(iso: &Path) -> Command {
         "REAR-ISO",
         "FAILURE",
         "-indev",
-    ])
-    .arg(iso)
-    .stdin(Stdio::null());
-    cmd
+    ]
+    .map(Into::into)
+    .into();
+    launch.args.push(iso.into());
+    launch.args.extend(args.iter().map(Into::into));
+    launch
 }
 
 fn reap() -> Reap {
@@ -249,13 +260,8 @@ fn reap() -> Reap {
     }
 }
 
-fn spawn(cmd: &mut Command, name: &str) -> Result<ContainedChild> {
-    platform::spawn_contained(cmd, &reap()).map_err(|e| {
-        if let Err(unconfirmed) = e.gone {
-            log::warn!("{name} {unconfirmed}");
-        }
-        anyhow::Error::new(e.error).context(format!("starting {name}"))
-    })
+fn spawn(launch: Launch, name: &str) -> Result<ContainedChild> {
+    platform::spawn(launch).with_context(|| format!("starting {name}"))
 }
 
 /// Waits for a readback process. It holds nothing worth a graceful stop.
@@ -265,7 +271,13 @@ fn finish(child: ContainedChild, name: &str, limit: Deadline) -> Result<()> {
             ensure!(status.success(), "{name} failed ({status})");
             Ok(())
         }
-        ChildOutcome::Stopped { reason, gone } => {
+        ChildOutcome::NotStarted(e, gone) => {
+            if let Err(unconfirmed) = gone {
+                log::warn!("{name} {unconfirmed}");
+            }
+            Err(e).with_context(|| format!("starting {name}"))
+        }
+        ChildOutcome::Stopped { reason, gone, .. } => {
             if let Err(unconfirmed) = gone {
                 log::warn!("{name} {unconfirmed}");
             }
@@ -283,12 +295,9 @@ fn verify(iso: &Path, stage: &Path, firmware: Firmware) -> Result<()> {
     let catalog = stage.join("catalog");
     let output =
         File::create(&catalog).with_context(|| format!("creating {}", catalog.display()))?;
-    let report = spawn(
-        reader(iso)
-            .args(["-report_el_torito", "plain"])
-            .stdout(output),
-        "xorriso",
-    )?;
+    let mut catalog_reader = reader(iso, &["-report_el_torito", "plain"]);
+    catalog_reader.stdout = output.into();
+    let report = spawn(catalog_reader, "xorriso")?;
     finish(report, "xorriso", Deadline::never()).context("reading ISO boot catalog")?;
     let report = fs::read(&catalog).with_context(|| format!("reading {}", catalog.display()))?;
     ensure!(
@@ -299,29 +308,25 @@ fn verify(iso: &Path, stage: &Path, firmware: Firmware) -> Result<()> {
 
     // Stream directly from the ISO. Waiting for tar first relies on xorriso starting no
     // helper that holds the pipe open, so that its exit ends tar's input.
-    let mut read = spawn(
-        reader(iso)
-            .args([
-                "-osirrox",
-                "on",
-                "-concat",
-                "overwrite",
-                "-",
-                "/backup/backup.tar.gz",
-                "--",
-            ])
-            .stdout(Stdio::piped()),
-        "xorriso",
-    )?;
+    let mut backup_reader = reader(
+        iso,
+        &[
+            "-osirrox",
+            "on",
+            "-concat",
+            "overwrite",
+            "-",
+            "/backup/backup.tar.gz",
+            "--",
+        ],
+    );
+    backup_reader.stdout = Stdio::Piped;
+    let mut read = spawn(backup_reader, "xorriso")?;
     let pipe = read.take_stdout().context("backup pipe")?;
-    let check = spawn(
-        Command::new("tar")
-            .args(["--ignore-zeros", "-tzf", "-"])
-            .stdin(pipe)
-            .stdout(Stdio::null()),
-        "tar",
-    )
-    .and_then(|tar| finish(tar, "tar", Deadline::never()));
+    let mut tar = launch("tar");
+    tar.args = ["--ignore-zeros", "-tzf", "-"].map(Into::into).into();
+    tar.stdin = pipe.into();
+    let check = spawn(tar, "tar").and_then(|tar| finish(tar, "tar", Deadline::never()));
     // After a tar failure, allow xorriso time to report its own status.
     let limit = if check.is_ok() {
         Deadline::never()

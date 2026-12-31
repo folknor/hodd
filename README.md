@@ -608,7 +608,9 @@ changed:
   also exits 130 on Windows.
 - If the repository, a backup path or a password file does not answer before the backup
   starts, the run now gives up when its time is over, with exit code 20. It could hang until
-  the task's time limit. The same goes for the check of a hook's manifest.
+  the task's time limit. The same goes for the check of a hook's manifest, and for starting
+  the worker or a hook: the start of a hook counts toward its `timeout`, so an always-after
+  hook on a share that does not answer no longer keeps the status from being written.
 - `hodd snapshots` prints `errors=?` for snapshots that restic rewrote or made.
 - `hodd maintenance` reports its retention decisions on stderr. Restic's table is gone.
 

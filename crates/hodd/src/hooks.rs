@@ -27,9 +27,6 @@
 use std::ffi::{OsStr, OsString};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-#[cfg(not(windows))]
-use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -38,7 +35,9 @@ use serde::Deserialize;
 
 use crate::config::{Hook, HookWhen};
 use crate::deadline::{Cutoff, Deadline};
-use crate::platform::{self, ChildGone, ChildOutcome, ChildStop, OnInterrupt, Reap, Unconfirmed};
+use crate::platform::{
+    self, ChildGone, ChildOutcome, ChildStop, Launch, OnInterrupt, Reap, Unconfirmed,
+};
 use crate::protocol::{ARTIFACT_BUDGET, Artifact, MAX_MANIFEST_ARTIFACTS};
 use crate::run_id::RunId;
 use crate::state::RunDir;
@@ -390,8 +389,8 @@ pub fn prune_run_dirs(runs: &Path, current: &str) {
 /// config lets declare a manifest, and absent for the after phases, which can run on an
 /// ending reached before the roots were validated. A manifest hook given none fails before
 /// it starts, so it can do no work and no empty manifest can pass. `env` the host
-/// variables it inherits. `None` when an interrupt came before the hook's process started:
-/// the hook was skipped, not failed.
+/// variables it inherits. `None` when an interrupt came before the hook's start was begun:
+/// the hook was skipped, not failed. The start itself counts as part of the hook's run.
 pub fn run(
     hook: &Hook,
     run_id: &str,
@@ -462,19 +461,27 @@ pub fn run(
             .with_context(|| format!("creating hook output file {}", log_path.display()))?;
         log = Some(log_path.display().to_string());
         let stdout = output.try_clone().context("duplicating hook output file")?;
-        let mut cmd = Command::new(program);
-        cmd.env_clear();
-        cmd.envs(env.0.iter().map(|(name, value)| (name, value)));
-        cmd.args(args)
-            .current_dir(run_dir)
-            .env(ENV_HODD_RUN_ID, run_id)
-            .env(ENV_HODD_PHASE, hook.when.as_str())
-            .env(ENV_HODD_RESULT, result);
-        if let Some(m) = &manifest_path {
-            cmd.env(ENV_HODD_MANIFEST, m);
+        // The inherited names are allowlisted, and none of the hook's own is among them.
+        let mut env = env.0.clone();
+        for (name, value) in [
+            (ENV_HODD_RUN_ID, run_id),
+            (ENV_HODD_PHASE, hook.when.as_str()),
+            (ENV_HODD_RESULT, result),
+        ] {
+            env.push((name.into(), value.into()));
         }
-        #[cfg(not(windows))]
-        cmd.stdin(Stdio::null()).stdout(stdout).stderr(output);
+        if let Some(m) = &manifest_path {
+            env.push((ENV_HODD_MANIFEST.into(), m.into()));
+        }
+        let mut launch = Launch::new(program.into(), env);
+        launch.args = args.iter().map(Into::into).collect();
+        launch.cwd = Some(run_dir.to_path_buf());
+        launch.stdout = stdout.into();
+        launch.stderr = output.into();
+        #[cfg(windows)]
+        {
+            launch.no_console = true;
+        }
         // Checked first: an interrupt observed before the spawn is a skip, not a failed
         // hook, even when the budget also ran out meanwhile. An always-after hook is
         // started anyway: it is the cleanup an interrupted run still owes.
@@ -486,33 +493,37 @@ pub fn run(
         }
         // The hook's process tree is killed when it ends or is stopped. Work it handed to
         // a service, such as a SQL Server BACKUP, is not cancelled.
-        #[cfg(windows)]
-        let child = platform::spawn_hook(&cmd, &stdout, &output);
-        #[cfg(not(windows))]
-        let child = platform::spawn_contained(&mut cmd, &reap);
-        let child = match child {
-            Ok(child) => child,
-            Err(e) => {
-                let error = anyhow!(e.error).context(format!("starting `{program}`"));
-                return Err(stop_error(error, e.gone));
-            }
-        };
+        let child = platform::spawn(launch).with_context(|| format!("starting `{program}`"))?;
         // A console close stops the hook here. The shared reap path cuts the reap at the
         // close deadline, just as it does for the worker.
         let status = match child.supervise(stop, &reap, None, on_interrupt, || Ok(())) {
             ChildOutcome::Exited(status, _) => status,
-            ChildOutcome::Stopped { reason, gone } => {
+            ChildOutcome::NotStarted(error, gone) => {
+                let error = anyhow!(error).context(format!("starting `{program}`"));
+                return Err(stop_error(error, gone));
+            }
+            ChildOutcome::Stopped {
+                reason,
+                gone,
+                starting,
+            } => {
+                // Says where to look: the program or a `PATH` directory did not answer.
+                let phase = if starting {
+                    format!(" while starting `{program}`")
+                } else {
+                    String::new()
+                };
                 let error = match reason {
                     ChildStop::Deadline(cutoff) => {
                         if cutoff != Cutoff::Own {
                             cut_by_run = Some(cutoff);
                         }
                         anyhow!(
-                            "timed out at {cutoff} after {:.1}s",
+                            "timed out at {cutoff} after {:.1}s{phase}",
                             start.elapsed().as_secs_f64()
                         )
                     }
-                    ChildStop::Interrupt => anyhow!("interrupted"),
+                    ChildStop::Interrupt => anyhow!("interrupted{phase}"),
                     ChildStop::WaitFailed(e) => anyhow!(e).context("waiting for hook process"),
                 };
                 return Err(stop_error(error, gone));
@@ -574,7 +585,7 @@ pub fn run(
     })
 }
 
-/// An interrupt seen before the hook's process was started.
+/// An interrupt seen before the hook's start was begun.
 #[derive(Debug)]
 struct NotStarted;
 
@@ -885,9 +896,9 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
     fn gone(pid: u32) -> std::io::Result<bool> {
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(5) {
-            let probe = Command::new("/bin/sh")
+            let probe = std::process::Command::new("/bin/sh")
                 .args(["-c", &format!("kill -0 {pid}")])
-                .stderr(Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .status()?;
             if !probe.success() {
                 return Ok(true);

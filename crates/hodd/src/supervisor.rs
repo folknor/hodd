@@ -34,7 +34,9 @@ use crate::hooks;
 use crate::interrupt;
 use crate::journal::{self, Entry, Journal, Quality, State, UnsupportedFormat};
 use crate::lock;
-use crate::platform::{ChildGone, ChildOutcome, ChildStop, OnInterrupt, Reap, Unconfirmed, Wake};
+use crate::platform::{
+    ChildGone, ChildOutcome, ChildStop, Launch, OnInterrupt, Reap, Stdio, Unconfirmed, Wake,
+};
 use crate::protocol::tags::{ARTIFACT_CHECKS_TAG, HODD_TAG, MANIFEST_FAILURE_TAG, run_tag};
 use crate::protocol::{self, Artifact, Counts, FRAME_MAX, Job, Msg, ResolverSpec, WorkerResult};
 use crate::run_id::RunId;
@@ -190,7 +192,7 @@ pub struct Args {
 /// minute: the reap of one hook (hooks run one after another, and those left once
 /// `max-runtime` has passed fail before their start, however many are configured), the
 /// status lock and the log flushes. The rest is synchronous work that cannot be cut and so
-/// has no bound to add up: COM calls, starting a process, and journal and status publication.
+/// has no bound to add up: COM calls, and journal and status publication.
 pub fn task_time_limit_minutes(max_runtime: Duration) -> u64 {
     const BACKSTOP_MARGIN_MINUTES: u64 = 30;
     max_runtime.as_secs().div_ceil(60) + BACKSTOP_MARGIN_MINUTES
@@ -287,6 +289,8 @@ struct WorkerOutcome<'a> {
     started: bool,
     /// `committed` (or a result naming a snapshot) was received.
     committed: bool,
+    /// The worker was never given its job, without which it cannot commit.
+    job_withheld: bool,
     /// The worker's whole output was read and decoded up to end of file.
     report_complete: bool,
     /// A `fatal` message was received.
@@ -315,13 +319,13 @@ struct Settled<'a> {
 }
 
 /// The one commit rule: a received snapshot id is
-/// `committed`; `not` needs proof that no snapshot can exist, which is a dry run, or a
-/// whole, decoded report without `started` (the worker sends it before the archive and
-/// stops if it cannot); everything else is `unknown`.
+/// `committed`; `not` needs proof that no snapshot can exist, which is a dry run, a worker
+/// that never got its job, or a whole, decoded report without `started` (the worker sends it
+/// before the archive and stops if it cannot); everything else is `unknown`.
 fn settle<'a>(o: &WorkerOutcome<'a>) -> Settled<'a> {
     let commit = if o.committed {
         Commit::Committed
-    } else if o.dry_run || (!o.started && o.report_complete) {
+    } else if o.dry_run || o.job_withheld || (!o.started && o.report_complete) {
         Commit::Not
     } else {
         Commit::Unknown
@@ -550,9 +554,10 @@ pub fn backup(cfg: &Config, args: Args) -> Exit {
     interrupt::install();
     let mut step_lost = false;
     let exit = backup_inner(cfg, args, &mut step_lost);
-    if step_lost {
+    let left_behind = step_lost || crate::platform::start_left_behind();
+    if left_behind {
         log::info!(
-            "a step before the worker gave no result: ending the process without its thread"
+            "a step or the start of a program is not over: ending the process without its thread"
         );
     }
     // The run lock is released by now, on purpose. A thread stuck in a call that the system
@@ -561,7 +566,7 @@ pub fn backup(cfg: &Config, args: Args) -> Exit {
     // it got no answer either. The `step` module says why the thread may overlap the next run.
     // Before `take`: a closing console ends the process once it returns.
     log.flush();
-    if step_lost {
+    if left_behind {
         // Everything the run has to say is written. The ordinary end of a process on Windows
         // can block on the thread, which may be anywhere in a system library. Before `take`
         // too, so that a closing console cannot replace the exit code.
@@ -1859,13 +1864,12 @@ impl Run<'_> {
         let spawn = || {
             let encoded = encoded.map_err(|e| (io::Error::other(e), Worker::NotSpawned))?;
             let exe = std::env::current_exe().map_err(|e| (e, Worker::NotSpawned))?;
-            let mut child = crate::platform::spawn_worker(
-                &exe,
-                &crate::hooks::worker_environment(binary),
-                #[cfg(not(windows))]
-                &reap,
-            )
-            .map_err(|e| (e.error, Worker::from(e.gone)))?;
+            let mut launch = Launch::new(exe.into(), crate::hooks::worker_environment(binary));
+            launch.args = vec!["worker".into()];
+            launch.stdin = Stdio::Piped;
+            launch.stdout = Stdio::Piped;
+            launch.stderr = Stdio::Piped;
+            let mut child = crate::platform::spawn(launch).map_err(|e| (e, Worker::NotSpawned))?;
             let Some(stdin) = child.take_stdin() else {
                 return Err((
                     io::Error::other("worker stdin was not piped"),
@@ -1950,6 +1954,7 @@ impl Run<'_> {
         let stop_at = self.soft_bound();
         let (handoff_tx, handoff) = mpsc::channel();
         let mut pending = Some((job, handoff_tx));
+        let mut job_withheld = true;
         let outcome = child.supervise(stop_at, &reap, Some(&output), OnInterrupt::Stop, || {
             if let Some(((stdin, encoded, accept_report), tx)) =
                 take_worker_job(&mut pending, &greeting, crate::worker::greeting(), stop_at)?
@@ -1964,6 +1969,7 @@ impl Run<'_> {
                         wake.notify();
                     })
                     .map_err(|e| io::Error::new(e.kind(), format!("starting job writer: {e}")))?;
+                job_withheld = false;
                 _ = accept_report.send(());
             }
             self.drain(&rx, &mut started, &mut fatal);
@@ -1979,12 +1985,27 @@ impl Run<'_> {
         drop(pending);
         let mut exit_status = None;
         let mut stop = None;
+        let mut start_error = None;
+        let mut never_started = false;
         let gone = match outcome {
             ChildOutcome::Exited(status, gone) => {
                 exit_status = Some(status);
                 Ok(gone)
             }
-            ChildOutcome::Stopped { reason, gone } => {
+            ChildOutcome::NotStarted(error, gone) => {
+                never_started = true;
+                start_error = Some(error);
+                if let Err(unconfirmed) = &gone {
+                    self.diagnostics.error(format!("worker {unconfirmed}"));
+                }
+                gone
+            }
+            ChildOutcome::Stopped {
+                reason,
+                gone,
+                starting,
+            } => {
+                never_started = starting;
                 match reason {
                     ChildStop::Deadline(_) => stop = Some(Stop::Deadline),
                     ChildStop::Interrupt => stop = Some(Stop::Interrupt),
@@ -2003,9 +2024,13 @@ impl Run<'_> {
         // direct child's exit does not prove end of file. Without it the report stays
         // incomplete, and what was already queued is still drained below.
         // The wait drains too: a reader blocked on a full queue would never finish.
+        // Without a job there is no report to wait for, and on Windows the thread of a start
+        // that was given up can hold the other end open.
         let mut report_complete = false;
         let join_by = self.run_bound();
-        if gone.is_ok() {
+        if job_withheld {
+            // The reader ends by itself: nothing it could still read is accepted.
+        } else if gone.is_ok() {
             loop {
                 self.drain(&rx, &mut started, &mut fatal);
                 match finished_rx.try_recv() {
@@ -2048,8 +2073,11 @@ impl Run<'_> {
         // Worker log lines are diagnostics, not the report: a relay that has not ended
         // shortly after a confirmed exit is switched off with a warning. After an
         // unconfirmed exit it is switched off without waiting.
+        // One that never started wrote no lines.
         let relayed = relay.and_then(|relay| {
-            if gone.is_ok() {
+            if never_started {
+                Ok(())
+            } else if gone.is_ok() {
                 relay.finish(join_by)
             } else {
                 Err(
@@ -2062,6 +2090,14 @@ impl Run<'_> {
             self.diagnostics.notice(gap);
         }
         self.worker = Worker::from(gone);
+        if let Some(error) = start_error {
+            self.diagnostics.error(format!("starting worker: {error}"));
+            return Exit::Fatal;
+        }
+        if never_started {
+            self.diagnostics
+                .warn("the worker was still starting when it was given up".into());
+        }
         let (notes, last) = std::mem::take(&mut self.worker_notes);
         self.diagnostics.worker_notes(notes);
         if started && !last {
@@ -2080,6 +2116,7 @@ impl Run<'_> {
             interrupted: interrupt::requested(),
             dry_run,
             started,
+            job_withheld,
             committed: self.commit == Commit::Committed,
             report_complete,
             fatal,
@@ -2618,7 +2655,6 @@ mod tests {
     mod greeting {
         use super::*;
         use std::io::Read;
-        use std::process::{Command, Stdio};
 
         const JOB: &[u8] = b"job bytes";
 
@@ -2629,16 +2665,17 @@ mod tests {
         ) -> anyhow::Result<(ChildOutcome, bool, Vec<u8>)> {
             // Echo any stdin bytes. With stdin held open, the child only ends
             // on supervisor stop, or after the matching job writer closes stdin.
-            let mut cmd = Command::new("sh");
-            cmd.args(["-c", r#"printf '%s' "$1"; exec cat"#, "worker", greeting])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped());
+            let mut launch = Launch::new("sh".into(), std::env::vars_os().collect());
+            launch.args = ["-c", r#"printf '%s' "$1"; exec cat"#, "worker", greeting]
+                .map(Into::into)
+                .into();
+            launch.stdin = Stdio::Piped;
+            launch.stdout = Stdio::Piped;
             let reap = Reap {
                 bound: Duration::from_secs(5),
                 ceiling: Deadline::never(),
             };
-            let mut child =
-                crate::platform::spawn_contained(&mut cmd, &reap).map_err(|e| e.error)?;
+            let mut child = crate::platform::spawn(launch)?;
             let mut stdin = child.take_stdin();
             let stdout = child
                 .take_stdout()
@@ -2686,7 +2723,7 @@ mod tests {
                     supervise_greeting(&format!("{received}\n"), expected, Duration::from_secs(5))?;
                 assert!(matches!(
                     outcome,
-                    ChildOutcome::Stopped { reason: ChildStop::WaitFailed(error), gone: Ok(_) }
+                    ChildOutcome::Stopped { reason: ChildStop::WaitFailed(error), gone: Ok(_), .. }
                         if error.kind() == io::ErrorKind::InvalidData
                 ));
                 assert!(withheld);
@@ -2705,7 +2742,8 @@ mod tests {
                 outcome,
                 ChildOutcome::Stopped {
                     reason: ChildStop::Deadline(_),
-                    gone: Ok(_)
+                    gone: Ok(_),
+                    ..
                 }
             ));
             assert!(withheld);
@@ -3159,6 +3197,11 @@ mod tests {
             },
         ] {
             assert_eq!(settle(&o).commit, Commit::Unknown, "{o:?}");
+            let withheld = WorkerOutcome {
+                job_withheld: true,
+                ..o
+            };
+            assert_eq!(settle(&withheld).commit, Commit::Not, "{withheld:?}");
         }
         assert_eq!(
             settle(&WorkerOutcome {

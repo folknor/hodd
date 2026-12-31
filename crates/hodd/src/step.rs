@@ -20,8 +20,8 @@
 //!
 //! The journal and the other files of the state directory are written on the supervisor's own
 //! thread for that reason. An abandoned write could undo what the run still has to record.
-//! Starting a hook or the worker is not a step either: a process created after the run gave up
-//! on it would run unsupervised.
+//! Starting a hook or the worker is not a step either: it is part of the child's supervision
+//! ([`platform::spawn`]), which ends a child whose start was given up.
 
 use std::io;
 use std::sync::Arc;
