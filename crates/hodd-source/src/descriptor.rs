@@ -7,7 +7,8 @@
 //! the entries for explicit ones and adds those of the folder it restores into.
 //!
 //! So the DACL is read a second time without those parts, and [`with_inheritance`] copies the
-//! marks over. Portable, so that it is tested on Linux.
+//! marks over. Windows also puts explicit entries before inherited ones when it works the marks
+//! out, so the order comes from that read too. Portable, so that it is tested on Linux.
 
 use crate::le_cursor::LeCursor;
 
@@ -27,8 +28,11 @@ const ACL_HEADER_LEN: usize = 8;
 /// Where the flags are in an access control entry.
 const ACE_FLAGS_AT: usize = 1;
 const INHERITED_ACE: u8 = 0x10;
+const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+const ACCESS_DENIED_ACE_TYPE: u8 = 1;
 
 const MALFORMED: &str = "malformed security descriptor";
+const DACL_DIFFERS: &str = "two reads differ in the DACL";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Dacl<'a> {
@@ -50,19 +54,34 @@ impl Ace<'_> {
         self.bytes[ACE_FLAGS_AT]
     }
 
-    /// Whether both say the same, marks aside.
-    fn same_access(&self, other: &Self) -> bool {
-        self.bytes.len() == other.bytes.len()
-            && self
-                .bytes
-                .iter()
-                .zip(other.bytes)
-                .enumerate()
-                .all(|(at, (a, b))| {
-                    let ignored = if at == ACE_FLAGS_AT { INHERITED_ACE } else { 0 };
-                    a | ignored == b | ignored
-                })
+    fn inherited(&self) -> bool {
+        self.flags() & INHERITED_ACE != 0
     }
+
+    /// What it says, its mark aside.
+    fn unmarked(&self) -> Vec<u8> {
+        let mut bytes = self.bytes.to_vec();
+        bytes[ACE_FLAGS_AT] &= !INHERITED_ACE;
+        bytes
+    }
+
+    /// Whether it can trade places with `next`, the entry after it, without a change to what the
+    /// list allows. An allowing and a denying entry cannot, and other types are not judged.
+    fn commutes(&self, next: &Self) -> bool {
+        let kind = self.bytes[0];
+        kind == next.bytes[0] && matches!(kind, ACCESS_ALLOWED_ACE_TYPE | ACCESS_DENIED_ACE_TYPE)
+    }
+}
+
+/// The entries of a DACL in an order that is the same for all orders with the same effect.
+/// Of equal entries the unmarked come first, so that two lists compared pair by pair show a lost
+/// mark exactly if fewer of them are marked.
+fn sorted<'a, 'b>(entries: &'b [Ace<'a>]) -> Vec<&'b Ace<'a>> {
+    let mut sorted: Vec<_> = entries.iter().collect();
+    for run in sorted.chunk_by_mut(|a, b| a.commutes(b)) {
+        run.sort_by_cached_key(|ace| (ace.unmarked(), ace.inherited()));
+    }
+    sorted
 }
 
 #[derive(Debug)]
@@ -168,30 +187,38 @@ fn entries(list: &[u8], at: usize) -> Option<Vec<Ace<'_>>> {
 }
 
 /// `full` with the inheritance marks that `resolved`, a read of the same object's owner, group
-/// and DACL alone, has beyond it. Nothing else is changed.
+/// and DACL alone, has beyond it, and with the DACL's entries in that read's order. Nothing else
+/// is changed.
 ///
 /// Marks are only ever added, and only between descriptors that otherwise agree on owner, group
-/// and DACL. Anything else is an error: the object was changed between the reads, or Windows
-/// read its DACL in a way that does not fit the other one.
+/// and DACL. Entries may differ in order as long as none that allows moves across one that
+/// denies, which Microsoft documents for its conversion to automatic inheritance too. Anything
+/// else is an error: the object was changed between the reads, or Windows read its DACL in a way
+/// that does not fit the other one. The documentation also lets one entry stand for several, but
+/// here that could not be told from an entry removed between the reads.
 pub fn with_inheritance(full: &[u8], resolved: &[u8]) -> Result<Vec<u8>, &'static str> {
     let base = Descriptor::parse(full).ok_or(MALFORMED)?;
     let marked = Descriptor::parse(resolved).ok_or(MALFORMED)?;
     if (base.owner, base.group) != (marked.owner, marked.group) {
         return Err("two reads differ in owner or group");
     }
-    let pairs = match (&base.dacl, &marked.dacl) {
-        (Dacl::Absent, Dacl::Absent) | (Dacl::Null, Dacl::Null) => Vec::new(),
-        (Dacl::Entries(a), Dacl::Entries(b))
-            if a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.same_access(b)) =>
-        {
-            a.iter().zip(b).collect()
-        }
-        _ => return Err("two reads differ in the DACL"),
+    let (old, new): (&[Ace], &[Ace]) = match (&base.dacl, &marked.dacl) {
+        (Dacl::Absent, Dacl::Absent) | (Dacl::Null, Dacl::Null) => (&[], &[]),
+        (Dacl::Entries(a), Dacl::Entries(b)) => (a, b),
+        _ => return Err(DACL_DIFFERS),
     };
+    let (a, b) = (sorted(old), sorted(new));
+    if !a
+        .iter()
+        .map(|ace| ace.unmarked())
+        .eq(b.iter().map(|ace| ace.unmarked()))
+    {
+        return Err(DACL_DIFFERS);
+    }
     let lost = base.control & DACL_MARKS & !marked.control != 0
-        || pairs
-            .iter()
-            .any(|(a, b)| a.flags() & INHERITED_ACE & !b.flags() != 0);
+        || a.iter()
+            .zip(&b)
+            .any(|(a, b)| a.inherited() && !b.inherited());
     if lost {
         return Err("two reads differ in the DACL's inheritance");
     }
@@ -199,8 +226,10 @@ pub fn with_inheritance(full: &[u8], resolved: &[u8]) -> Result<Vec<u8>, &'stati
     let mut out = full.to_vec();
     let control = base.control | marked.control & DACL_MARKS;
     out[CONTROL_AT..CONTROL_AT + 2].copy_from_slice(&control.to_le_bytes());
-    for (a, b) in pairs {
-        out[a.at + ACE_FLAGS_AT] = b.flags();
+    // The same entries, so together they fill the same bytes, whatever their order.
+    if let Some(first) = old.first() {
+        let entries: Vec<u8> = new.iter().flat_map(|ace| ace.bytes).copied().collect();
+        out[first.at..first.at + entries.len()].copy_from_slice(&entries);
     }
     Ok(out)
 }
@@ -214,10 +243,7 @@ pub fn dacl_marks(bytes: &[u8]) -> Option<(bool, Vec<bool>)> {
     };
     Some((
         descriptor.control & SE_DACL_PROTECTED != 0,
-        entries
-            .iter()
-            .map(|ace| ace.flags() & INHERITED_ACE != 0)
-            .collect(),
+        entries.iter().map(Ace::inherited).collect(),
     ))
 }
 
@@ -318,6 +344,96 @@ mod tests {
                 Ok(full(marks, flags))
             );
         }
+    }
+
+    /// Windows puts explicit entries first when it works out the marks.
+    #[test]
+    fn entries_get_the_order_they_were_marked_in() {
+        const READ: u32 = 0x0012_00a9;
+        let id = INHERITED_ACE;
+        // Entries of different lengths, so none lands where another was.
+        let long = |flags: u8| {
+            let mut ace = ace(ALLOW, flags, FULL, 32);
+            ace.extend([0; 4]);
+            ace[2] += 4;
+            ace
+        };
+        let full = |entries: &[Vec<u8>]| {
+            let audit = acl(&[ace(2, 0x40, 1, 18)], 0);
+            descriptor(
+                SE_DACL_PRESENT | SE_SACL_PRESENT | SE_SACL_AUTO_INHERITED,
+                0,
+                Some(&audit),
+                Some(&acl(entries, 4)),
+            )
+        };
+        for (before, after) in [
+            // The last two are for the same account.
+            (
+                vec![ace(ALLOW, 0, FULL, 18), long(0), ace(ALLOW, 0, READ, 32)],
+                vec![ace(ALLOW, 0, READ, 32), ace(ALLOW, id, FULL, 18), long(id)],
+            ),
+            // Within the denying entries and within the allowing ones.
+            (
+                vec![
+                    ace(DENY, 0, 1, 18),
+                    ace(DENY, 0, 2, 32),
+                    long(0),
+                    ace(ALLOW, 0, READ, 32),
+                ],
+                vec![
+                    ace(DENY, 0, 2, 32),
+                    ace(DENY, 0, 1, 18),
+                    ace(ALLOW, 0, READ, 32),
+                    long(id),
+                ],
+            ),
+            // One of two equal entries is inherited.
+            (
+                vec![ace(ALLOW, id, READ, 32), ace(ALLOW, 0, READ, 32)],
+                vec![ace(ALLOW, 0, READ, 32), ace(ALLOW, id, READ, 32)],
+            ),
+        ] {
+            assert_eq!(
+                with_inheritance(&full(&before), &resolved(0, &after)),
+                Ok(full(&after))
+            );
+        }
+    }
+
+    #[test]
+    fn an_order_with_another_effect_is_refused() {
+        const CALLBACK: u8 = 9;
+        let (a, b) = (ace(ALLOW, 0, 1, 18), ace(ALLOW, 0, 2, 32));
+        let deny = ace(DENY, 0, 2, 18);
+        let (other, another) = (ace(CALLBACK, 0, 1, 18), ace(CALLBACK, 0, 2, 32));
+        for (before, after) in [
+            ([&deny, &a, &b], [&a, &deny, &b]),
+            ([&a, &deny, &b], [&b, &deny, &a]),
+            ([&a, &other, &b], [&b, &other, &a]),
+            ([&a, &other, &another], [&a, &another, &other]),
+        ] {
+            let read = |entries: [&Vec<u8>; 3]| resolved(0, &entries.map(Clone::clone));
+            assert_eq!(
+                with_inheritance(&read(before), &read(after)),
+                Err(DACL_DIFFERS)
+            );
+        }
+    }
+
+    /// An explicit entry can equal an inherited one. Losing it, or the mark of the other, is a
+    /// change of the object and not of how it was read.
+    #[test]
+    fn equal_entries_are_counted() {
+        let (explicit, inherited) = (ace(ALLOW, 0, 1, 32), ace(ALLOW, INHERITED_ACE, 1, 32));
+        let both = resolved(0, &[explicit.clone(), inherited.clone()]);
+        assert_eq!(
+            with_inheritance(&both, &resolved(0, std::slice::from_ref(&inherited))),
+            Err(DACL_DIFFERS)
+        );
+        assert!(with_inheritance(&both, &resolved(0, &[explicit.clone(), explicit])).is_err());
+        let marked = resolved(0, &[inherited.clone(), inherited]);
+        assert_eq!(with_inheritance(&both, &marked), Ok(marked));
     }
 
     #[test]

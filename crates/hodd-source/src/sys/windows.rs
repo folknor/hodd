@@ -688,9 +688,9 @@ fn security_descriptor(f: &File, info: u32) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-/// The security descriptor to record: `info`, with the inheritance marks of the DACL that a
-/// read of owner, group and DACL alone gives ([`descriptor`]). Restic reads once and lacks
-/// them for the same objects.
+/// The security descriptor to record: `info`, with the inheritance marks and the order of the
+/// DACL that a read of owner, group and DACL alone gives ([`descriptor`]). Restic reads once
+/// and lacks the marks for the same objects.
 ///
 /// Reads of a live object can fall on either side of a change, so a pair that does not fit is
 /// read once more. After that the descriptor is recorded as `info` gave it, with a note.
@@ -1317,17 +1317,19 @@ mod tests {
         let folder = fixture.path().join("folder");
         hodd_test_fixture::acl::unmarked(&folder)?;
 
-        // Protected and explicit, and unprotected and inherited from that folder.
+        // Protected and explicit, unprotected and inherited from that folder, and inherited but
+        // for one entry, which is last on disk and first where the marks are worked out.
         for (path, expected) in [
             (folder.clone(), (true, vec![false, false])),
             (folder.join("file.txt"), (false, vec![true, true])),
+            (folder.join("mixed.txt"), (false, vec![false, true, true])),
         ] {
             // The single read has to show the defect, or the rest proves nothing.
             let f = path_open(&path, READ_CONTROL, FILE_FLAG_OPEN_NO_RECALL)?;
             let single = security_descriptor(&f, LOW_SECURITY_INFO)?.unwrap_or_default();
             assert_eq!(
                 descriptor::dacl_marks(&single),
-                Some((false, vec![false, false])),
+                Some((false, vec![false; expected.1.len()])),
                 "{path:?}: this Windows gives the marks at once"
             );
             let st = stat_full(

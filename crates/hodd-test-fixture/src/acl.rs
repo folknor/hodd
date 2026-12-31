@@ -242,8 +242,9 @@ fn list(sddl: &str) -> (&str, &str) {
 }
 
 /// Makes `folder` with a `file.txt`, whose permissions say nothing on disk of their inheritance:
-/// not that the folder's are protected, nor that the file's are inherited. The SACL is marked
-/// auto-inherited. Needs an elevated process.
+/// not that the folder's are protected, nor that the file's are inherited. A `mixed.txt` has an
+/// explicit entry after the inherited ones, which Windows was seen to put first when it works out
+/// the marks. The SACL is marked auto-inherited. Needs an elevated process.
 ///
 /// # Errors
 ///
@@ -251,8 +252,10 @@ fn list(sddl: &str) -> (&str, &str) {
 /// disk without the marks, and Windows working them out.
 pub fn unmarked(folder: &Path) -> io::Result<()> {
     let file = folder.join("file.txt");
+    let mixed = folder.join("mixed.txt");
     fs::create_dir(folder)?;
     fs::write(&file, b"permissions without inheritance marks\n")?;
+    fs::write(&mixed, b"one of these permissions is explicit\n")?;
 
     // Administrators may only modify, so that the folder's entries do not pass for ones inherited
     // from a parent that gives full access. The check at the end tells if they did.
@@ -269,6 +272,12 @@ pub fn unmarked(folder: &Path) -> io::Result<()> {
             "(A;;FA;;;SY)(A;;0x1301bf;;;BA)",
             false,
             "(A;ID;FA;;;SY)(A;ID;0x1301bf;;;BA)",
+        ),
+        (
+            &mixed,
+            "(A;;FA;;;SY)(A;;0x1301bf;;;BA)(A;;0x1200a9;;;BA)",
+            false,
+            "(A;;0x1200a9;;;BA)(A;ID;FA;;;SY)(A;ID;0x1301bf;;;BA)",
         ),
     ];
     for (path, entries, ..) in items {

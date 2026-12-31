@@ -285,7 +285,8 @@ function Compare-StockResticTree {
     # Get-NodeAccess can merge entries. These are the recorded ones as they are.
     foreach ($fixture in @(
             @('unmarked', '^D:P(AI)?\(A;OICI;FA;;;SY\)\(A;OICI;0x1301bf;;;BA\)$'),
-            @('unmarked/file.txt', '^D:(AI)?\(A;ID;FA;;;SY\)\(A;ID;0x1301bf;;;BA\)$'))) {
+            @('unmarked/file.txt', '^D:(AI)?\(A;ID;FA;;;SY\)\(A;ID;0x1301bf;;;BA\)$'),
+            @('unmarked/mixed.txt', '^D:(AI)?\(A;;0x1200a9;;;BA\)\(A;ID;FA;;;SY\)\(A;ID;0x1301bf;;;BA\)$'))) {
         $descriptor = $actual["/$name/$($fixture[0])"].generic_attributes.'windows.security_descriptor'
         $raw = [Security.AccessControl.RawSecurityDescriptor]::new([Convert]::FromBase64String($descriptor), 0)
         $sddl = $raw.GetSddlForm([Security.AccessControl.AccessControlSections]::Access)
