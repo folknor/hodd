@@ -13,6 +13,7 @@ debug = true
 # nextest runs each test in its own process, many at a time.
 [[check]]
 name = "default"
+resolve = "workspace"
 features = [
     "hodd/test-seams",
     "hodd-vss/fault-injection",
@@ -36,16 +37,17 @@ debug = true
 # The workspace sweep includes vss-bindgen and picks up new members automatically.
 [[lint_sweep]]
 name = "windows-msvc"
+resolve = "workspace"
 target = "x86_64-pc-windows-msvc"
 features = ["hodd-vss/fault-injection", "hodd/test-seams"]
 
 # Resolve each package on its own: this checks bare hodd-vss and hodd's shipped serde edge.
-# The list is a policy, the shipped binary and its libraries, not a restatement of the
-# workspace (package mode requires an explicit list in any case).
+# List only the shipped binary and its libraries.
 [[lint_sweep]]
 name = "windows-msvc-shipped"
+resolve = "alone"
 packages = ["hodd-vss", "hodd-scrypt", "hodd-repo", "hodd-source", "hodd"]
-feature_unification = "package"
+without = ["hodd/test-seams", "hodd-vss/fault-injection"]
 target = "x86_64-pc-windows-msvc"
 
 # The gremlin scan reads no other script or pin format on its own.
