@@ -440,7 +440,7 @@ are gated on someone remembering a separate command. It is shaped this way becau
 need `pub(crate)` internals (`Packer`, `Indexer`, `PackSizer`, `Cancel`, `DecryptBackend`,
 `TreeItem`, `GlobalIndex`), so they cannot be integration tests, and need process isolation for
 the `/proc/self/task` thread-leak check and the watchdog. The answer chosen was a feature that
-turns a test module into `#[doc(hidden)] pub mod verify`, plus a 97-line supervisor crate.
+turns a test module into `#[doc(hidden)] pub mod verify`, plus a supervisor crate.
 
 Cost. A third workspace member and a public-but-hidden API whose only purpose is letting a test
 reach internals; cases that can rot unnoticed. The tool's thread-leak check is Linux-only and bails elsewhere, so the cases do
@@ -456,7 +456,7 @@ verbatim and the supervisor loop becomes a twenty-line test helper. (repo-verify
 
 The 2026-12-13 verification hunt adds, from two scopes. Repo-verify: `hodd-verify` runs only
 through `brokkr run verify`; neither `brokkr check` nor the Windows workflow has a step for it,
-and `run_case` bails on non-Linux (`threads()`), so none of its eleven cases protects anything
+and `run_case` bails on non-Linux (`threads()`), so none of its cases protects anything
 continuously and its README is unverified. The cases take seconds (128 files of 16 KiB, plus 2048
 for incremental), so a Linux-only test wrapper in `brokkr check` would cost very little.
 Repo-pipeline: it needs Python 3.11 and procfs, is wired into neither `brokkr check`, the brokkr
@@ -473,7 +473,7 @@ hodd-verify a CI step. (repo-verify, repo-pipeline)
 Shape now. The verifier has `verify::Source` over fixture entries read from disk, a
 `verify::storage::Store` wrapping `LocalBackend` with arm/disarm faults, the `Fault` enum
 (SlowHead, SlowWriter, PackWrite, ...), a `Probe::wait` condvar gate with timeout, and enters
-through `commands::backup::archive_with_parent_outcome` with its `Probe` as the archive's observer. The pipeline bench has `bench::pipeline::Source` over a
+through `commands::backup::prepare_archive` with its `Probe` as the archive's observer. The pipeline bench has `bench::pipeline::Source` over a
 generated xorshift template, `bench::pipeline::Sink` that counts and drops bytes with a gated
 fault, the `Scenario` enum (SlowHead, SlowSink, Cancel, Steady), `edges::writer_backlogged`
 polling every 250 us, and enters through `Archiver::new` directly with a hand-built
@@ -485,7 +485,7 @@ Cost. Every pipeline change that affects gating (for instance the pack-queue dep
 which both harnesses depend on) must be re-reasoned in two places with two gate mechanisms.
 The bench's `Archiver::new` path skips the repository setup (config validation path, index
 load, parent resolution through the repository); the verifier and the worker share
-`archive_with_parent_outcome`, the verifier through its crate-internal form that takes an
+`prepare_archive`, the verifier through its crate-internal form that takes an
 observer.
 
 Right shape. One `test_support` module (cfg(test) plus whatever the bench binary needs) with a
@@ -493,7 +493,7 @@ scriptable source (entries from a fixture model or a generator, with per-file re
 failures), a scriptable backend wrapper (pass-through to `LocalBackend` or to a counting null
 sink, with per-file-type delay, fail and panic rules), and one gate primitive built on the
 observer seam (`src/observe.rs`). Verify cases and bench scenarios become configurations of the same parts, and
-both enter through `archive_with_parent_outcome`, the call the worker makes. (repo-verify)
+both enter through `prepare_archive`, the call the worker makes. (repo-verify)
 
 ## DES-023 - The verifier depends on the CLI benchmark's Python generator and forges hodd's status.json
 
@@ -871,7 +871,7 @@ Committed` with `snapshot_id == None`, `quality` set while `commit == Not`, `vss
 `vss_set` and no `vss_release`, `result` present while `commit` disagrees with
 `result.snapshot_id`; `drain` patches the last case by hand ("a lost `committed` line does not
 hide the commit"). `repositories: Vec<String>` stands for "none, one, or a conflict", and the job
-is built with `repository_id: self.repositories.concat()`, correct only because `check_binding`
+is built with `repository_id: self.repositories.concat()`, correct only because `settle_binding`
 ran first; if that order breaks, concatenated ids go to the worker. (The validated roots are no
 longer a `Run` field: `main` holds them and passes them to `select_parent`, `start_vss` and the
 before-snapshot hooks.) The `backup_inner` doc comment accepts that "no step is
@@ -986,7 +986,7 @@ beside `protocol.rs`. (binary-control)
 
 Both the binary-control and the binary-reporting hunter report this.
 
-Shape now (binary-control). `check_binding`, `reconcile`, `root_strings`, the
+Shape now (binary-control). `binding_refusal`, `settle_binding`, `reconcile`, `root_strings`, the
 `attributable` rule and `unresolved_runs` in `publish_status`, and the
 journal-compaction gate are all methods on `Run`, which carries `entries`, `repositories`,
 `history_clean`, `journal_intact` and `listed_snapshots` for them; `select_parent` is a free
@@ -1025,7 +1025,7 @@ internal and the run-tag helpers moved there. The binary-reporting hunter: the j
 `confirm_binding` become transitions on `Attribution`; `JournalRead`'s diagnostics (warnings and
 the omitted count) stay as they are. Reach: `journal.rs` and the supervisor's history fields
 (`entries`, `repositories`, `history_clean`, `listed_snapshots`) and the code around
-`check_binding`; contained.
+`binding_refusal` and `settle_binding`; contained.
 
 Related dependency direction (binary-control): `config.rs` imports `protocol::tags` and
 `hooks::HookCommand`, and delegates layout validation to `state::Layout::check`. The reserved
@@ -1108,12 +1108,12 @@ truncation-order and overflow-notice defects are in `bugs-defect.md` and `bugs.m
 
 ## DES-055 - The repository existence probe is a separate client stack, and repository glue picks exit codes
 
-Shape now. `rest::probe_config` builds its own `Client` and `Endpoint`, runs its own HEAD, and
+Shape now. `rest::probe_config` builds its own `Endpoint`, with its own HTTP agent, runs its own HEAD, and
 classifies on its own (`Probe::{Exists, Missing, Denied, Other}`).
 `RestBackend::list_with_size(FileType::Config)` runs the same HEAD on a different client and
 collapses everything except 404 into an error. The local probe in `repo.rs` builds a
 `LocalBackend` and lists `Config`. `supervisor::main` probes, then calls `repo::open`, which builds
-a new `RestBackend`: two more clients, the TLS provider check, the URL parse and the endpoint.
+a new `RestBackend` with a second endpoint, agent and TLS connector.
 `repo::probe` converts `Probe` into `(Exit, String)`, and `repo::open` returns `Err((Exit,
 String))`, so the repository adapter picks process exit codes and flattens the error to a
 string. Open itself now classifies a missing config (hodd-repo's C011 code, mapped in
@@ -1211,7 +1211,7 @@ one-off probes and regex parsing.
 Shape now. `ps/register-task.ps1` registers the task, but every value it needs comes from hodd:
 `check-config --json` for the source name and default limit, and `check-config --task-time-limit`
 with `--task-max-runtime` for an override. It hand-quotes the config path with its own
-`Quote-WindowsCommandLineArgument` (a reimplementation of the MSVCRT argv rules that Rust's
+`ConvertTo-WindowsCommandLineArgument` (a reimplementation of the MSVCRT argv rules that Rust's
 `std::process` already implements and that `platform::spawn_hook` on Windows must also get right),
 builds the action string, and registers the event source through .NET
 `EventLog.CreateEventSource`. The task limit then exists in three places: the formula in

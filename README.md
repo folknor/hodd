@@ -601,6 +601,8 @@ changed:
 - Watch `unresolved_runs`. Even a partial backup can clear an undecided run from the list
   with just one warning.
 - `warnings` is filled more often, for example by files with alternate data streams.
+- `writer_findings` now also names VSS writers that Windows shows as unhealthy after the
+  backup was written. That does not change the exit code. `hodd status` now shows this list.
 - A server that is shut down during the first seconds of a backup now usually reports that run,
   with exit code 130 and event 1002, where the previous status used to stay. A second Ctrl-C
   also exits 130 on Windows.

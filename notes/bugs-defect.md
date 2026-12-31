@@ -41,23 +41,6 @@ that restore's lchown is a no-op; ctime, inode, ACLs and `generic_attributes` ar
 never checked. It proves the archiver does not mangle nodes it is handed, nothing about metadata
 capture. (repo-verify)
 
-## DEF-033 - The Windows EA read stops at 1 MiB
-
-`extended_attributes` stops doubling its buffer at 1 MiB and then turns
-`STATUS_BUFFER_OVERFLOW` into an error. NTFS caps EAs at 64 KiB, so this is unreachable on NTFS;
-on ReFS or another filesystem it is a warning, not silent loss. The hunter considers it fine as
-is. (source)
-
-## DEF-034 - Walker frames hold each ancestor's whole sorted listing
-
-As documented, each active ancestor `Frame` keeps its whole sorted listing, so a single directory
-with millions of entries is held fully in memory, twice over during the sort. The source hunter
-notes this is documented as a choice, not a defect. (source)
-
-The earlier hygiene account (growth bounded only by the input) listed the same thing: hodd-source
-frames hold each active ancestor's whole sorted listing; its proposal for that list was caps
-with a counted overflow. (pipeline, operator, repocore, source, vss, storage, tooling)
-
 ## DEF-035 - Parent matching across a reparse-class change depends on unproven filter bytes
 
 A file that moves between `File` and `FilterFile` (for example when dedup optimises it) keeps

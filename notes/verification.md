@@ -54,6 +54,14 @@ Windows can answer:
 
 (spar work on security descriptors)
 
+## VER-232 - The Windows test scripts have not run on Windows since they moved to shared modules
+
+`ps/HoddSmoke.psm1` and `scripts/HoddTest.psm1` now hold what the smoke and the Windows tests share, and
+`windows-e2e.ps1`, `windows-cache.ps1`, `windows-sql.ps1`, `windows-lifecycle.ps1`, `windows-vss.ps1` and
+`server-smoke.ps1` were rewritten around them. On Linux only the lint and the mock tests,
+`test-windows-scripts.ps1` among them, have run. A run of the Windows workflow with the SQL job settles it, apart
+from the smoke beyond `-FixtureOnly`. (swarm work on the script modules)
+
 ## VER-220 - The two-hop mount test passes without its fixture
 
 `two_hop_mount_resolves_to_child_shadow` in `crates/hodd-vss/tests/windows.rs` prints a SKIP line and returns
@@ -70,7 +78,10 @@ reported by others. Also unproven: that a backup root in or below a cloud direct
 accepts the tag, but if Windows does not open names through such a directory on a shadow copy, `verify_root` fails
 the whole snapshot set. That `vss = "preferred"` falls back to live reads for a root below a partly present cloud
 directory. And that a provider cannot dehydrate a file while hodd's handle is open, which `check_file` takes from
-Microsoft's documentation. (swarm work on cloud files)
+Microsoft's documentation. Nor is it known whether mount planning makes a provider fetch anything: it opens
+directories on the live volume for their attributes and names without `FILE_FLAG_OPEN_NO_RECALL`, and
+`located_ancestor` in `win/volume.rs` goes through cloud directories without asking whether they are partly
+present. (swarm work on cloud files)
 
 ## VER-210 - No test covers the VSS teardown when the handle goes away before handoff
 
@@ -129,20 +140,6 @@ The handle calls behind them in `win/volume.rs` have two Windows tests, which ha
 ancestor search and the canonical volume name on the test executable, and a volume mounted in a
 folder of its own (`a_mount_folder_gives_its_own_name_and_target`, elevated).
 `LiveTopology::mount_folders`, the enumeration itself, has none. (vss)
-
-## VER-064 - Assert-Reaped identifies processes by PID only
-
-`windows-lifecycle.ps1` `Assert-Reaped` identifies processes by PID only. The binary-control
-hunter: `Get-Process -Id` after a reap could match a reused PID and falsely report "survived"; it
-cannot falsely pass; low risk. The windows-scripts hunter: treating "no process with that PID" as
-reaped is fine in a 5 s window, and the `finally` block force-kills the observed PIDs anyway, so
-a leak in one case cannot contaminate the next. (binary-control, windows-scripts)
-
-## VER-065 - hook-argv prints a check it does not assert
-
-The lifecycle `hook-argv` case prints `Raw command lines identical` but does not assert it. That
-is deliberate, since only the parsed argv must match, but a reader of the logs may take the
-printed line as a check. (binary-control)
 
 ## VER-071 - The event log ids and levels are unproven on Windows
 
@@ -321,4 +318,10 @@ at 7fa294f. The close cases now also fail if status calls the run log incomplete
 did when the hook had used up the close deadline. That check has not run on Windows yet.
 `cleanup-interrupt` has no direct acknowledgement that the
 handler ran before release, and the close cases need a classic console window, so pseudoconsole
-behaviour is uncovered. (binary-control)
+behaviour is uncovered.
+
+Of the steps before the worker that the supervisor gives up on (`step::wait_for`), only one Ctrl-C during the
+repository probe is covered there (`repository-interrupt`). Not run on Windows: giving up the check of the backup
+paths, the password files, a hook's manifest, the repository open or the listing; the soft deadline or a console
+close during any such step; and a blocked call on a share, where ending the process may have to wait for the system
+to cancel the call. (binary-control; swarm work on the waits before the worker)

@@ -99,22 +99,6 @@ in the status then never empties. Nothing is lost.
 **Footprint:** `src/supervisor.rs`.
 **Existing entries:** DES-050.
 
-## LAT-144 - A writer that fails at BackupComplete produces no finding
-
-**Sources:** swarm work on VSS diagnostics (scout and implementer). **Evidence:** read in source, not run.
-**When:** now. It takes a writer that fails while it handles `BackupComplete`.
-
-After a confirmed `BackupComplete`, `Session::complete` gathers the writer statuses but never judges them.
-`writer::decide` documents and tests the Complete phase, where everything is a warning, yet its production calls are
-for inventory, prepare and snapshot only. A writer in `failed-at-backup-complete` is then a row in `writers` in
-`status.json`, with no finding and no warning. `image capture` reports nothing of it.
-
-**Fix:** none decided. Judging the phase adds a warning to every run on a host with such a writer, which is why the
-diagnostics work left it out.
-**Footprint:** `crates/hodd-vss/src/win/session.rs`, `crates/hodd-vss/src/writer.rs`, `src/supervisor.rs`,
-`src/image.rs`.
-**Existing entries:** DEF-041.
-
 ## LAT-145 - The writer lists in status.json have no size limit
 
 **Sources:** swarm work on VSS diagnostics (scout). **Evidence:** read in source, not run.
@@ -126,6 +110,25 @@ large the report gets.
 
 **Fix:** none decided.
 **Footprint:** `src/supervisor.rs`, `src/status.rs`.
+
+## LAT-146 - Starting a hook or the worker can block the supervisor with no bound
+
+**Sources:** swarm work on the waits before the worker (implementer's spar partner). **Evidence:** read in source,
+not reproduced.
+**When:** now. It takes a `PATH` directory, a hook program or a hodd executable on a share that does not answer.
+
+On Windows `spawn_hook` (`src/platform.rs`) resolves a bare program name with a `symlink_metadata` call in each `PATH`
+directory in turn (`resolve_hook_program`) and then calls `CreateProcessW`; `spawn_worker` calls `CreateProcessW`
+too. On Linux the spawn searches `PATH` itself. A hook's start comes after the last check of the interrupt and the
+deadline, so neither is noticed while it blocks, and if the call returns after all, the hook starts although the run
+was told to stop. Always-after hooks take the same path before the status is written, so a run that already gave up
+on an earlier step can still lose its status there.
+
+**Fix:** create the process suspended in its job on a helper thread, and resume it only if the supervisor still wants
+it, else end it. An always-after hook must still start after an interrupt. Moving only the `PATH` lookup off the
+supervisor thread leaves the same hang in the call after it.
+**Footprint:** `src/platform.rs`, `src/hooks.rs`, `src/supervisor.rs`.
+**Existing entries:** DES-051.
 
 # Part 2: waits on, or resolved by, new work
 
