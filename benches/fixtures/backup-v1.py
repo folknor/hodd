@@ -195,9 +195,12 @@ if __name__ == "__main__":
         require(sys.platform.startswith("linux") and Path("/proc/self/status").is_file(),
                 "backup benchmark needs Linux procfs for worker VmHWM")
     elif action == "prepare":
-        recipe, work, config, files, mib, repository, max_runtime_seconds = args
+        # The pipeline verifier takes only the source tree: it makes its own repository and
+        # does not run the config.
+        recipe, work, config, files, mib, *backup = args
+        repository, max_runtime_seconds = backup or (None, 3600)
         prepare(Path(recipe).absolute(), Path(work).absolute(), Path(config).absolute(),
-                int(files), int(mib), Path(repository), int(max_runtime_seconds))
+                int(files), int(mib), repository and Path(repository), int(max_runtime_seconds))
     elif action == "exclude-heavy":
         exclude_heavy(Path(args[0]), Path(args[1]))
     elif action == "mutate":

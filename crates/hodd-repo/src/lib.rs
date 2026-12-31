@@ -98,6 +98,7 @@ pub use crate::{
     error::{ErrorCode, ErrorKind, RusticError, RusticResult},
     id::{HexId, Id},
     observe::SourceWork,
+    parallelism::budget::MAX_UNOPENED_ENTRIES,
     repofile::{
         keyfile::format_passed_over_keys,
         snapshotfile::{SnapshotListing, SnapshotOptions, StringList, UNREPAIRED_TREES_TAG},

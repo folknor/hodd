@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -13,7 +13,7 @@ use bytes::Bytes;
 use log::debug;
 
 use crate::{
-    archiver::{TreeStackEmptyError, tree::TreeType},
+    archiver::tree::{TreeType, Unbalanced},
     backend::{decrypt::DecryptReadBackend, node::Node},
     blob::{
         DataId,
@@ -24,12 +24,12 @@ use crate::{
     index::ReadGlobalIndex,
 };
 
-/// The `ItemWithParent` is a `TreeType` wrapping the result of a parent search and a type `O`.
-///
-/// # Type Parameters
-///
-/// * `O` - The type of the `TreeType`.
-pub(crate) type ItemWithParent<O> = TreeType<(O, ParentResult<()>), ParentResult<TreeId>>;
+/// An entry that is not a directory, with the result of its parent search: the directory it is
+/// in, its node, and what opens it if its content is to be read.
+pub(crate) type EntryWithParent<O> = (PathBuf, Node, (Option<O>, ParentResult<()>));
+
+/// A walk item with the result of its parent search.
+pub(crate) type ItemWithParent<O> = TreeType<EntryWithParent<O>, ParentResult<TreeId>>;
 
 /// What a backup could not use of its parent, counted as it happens. A clone reads the same
 /// counts, so a caller can report them while the archive runs.
@@ -359,18 +359,20 @@ impl Parent {
     /// # Errors
     ///
     /// * If no directory was entered (the stack is empty).
-    fn finish_dir(&mut self) -> Result<(), TreeStackEmptyError> {
-        self.current = self.stack.pop().ok_or(TreeStackEmptyError)?;
+    fn finish_dir(&mut self) -> RusticResult<()> {
+        self.current = self.stack.pop().ok_or(Unbalanced::NotOpened)?;
         Ok(())
     }
 
     /// Pairs a walk item with its parent: the matched parent subtree for a directory,
     /// whether a file matched (taking the parent's content if [`reusable_content`] allows it).
+    /// A file with reused content loses its opener here: on Windows that holds a handle of
+    /// the file's directory, which should not wait for a file reader.
     ///
     /// # Type Parameters
     ///
     /// * `BE` - The type of the backend.
-    /// * `O` - The type of the tree item.
+    /// * `O` - The type that opens a file.
     ///
     /// # Arguments
     ///
@@ -380,14 +382,14 @@ impl Parent {
     ///
     /// # Errors
     ///
-    /// * If the tree stack is empty.
+    /// * If the item closes a directory that is not open.
     pub(crate) fn process<O>(
         &mut self,
         be: &impl DecryptReadBackend,
         index: &impl ReadGlobalIndex,
-        item: TreeType<O, OsString>,
+        item: TreeType<(PathBuf, Node, Option<O>), OsString>,
         diagnostics: &dyn BackupDiagnostics,
-    ) -> Result<ItemWithParent<O>, TreeStackEmptyError> {
+    ) -> RusticResult<ItemWithParent<O>> {
         let result = match item {
             TreeType::NewTree((path, node, tree)) => {
                 let matched = self.is_parent(&node, &tree).map(|_| ());
@@ -405,13 +407,14 @@ impl Parent {
                 self.finish_dir()?;
                 TreeType::EndTree
             }
-            TreeType::Other((path, mut node, open)) => {
+            TreeType::Other((path, mut node, mut open)) => {
                 let parent = self.is_parent(&node, &node.name());
                 let parent = match parent {
                     // Only a file has anything to take over.
                     ParentResult::Matched(p_node) if p_node.is_file() => {
                         if let Some(content) = reusable_content(p_node, index) {
                             node.content = Some(content.to_vec());
+                            open = None;
                             ParentResult::Matched(())
                         } else {
                             self.counts.reject_nodes(1);
@@ -634,6 +637,35 @@ mod tests {
         }
     }
 
+    /// Only a file whose content is still to be read keeps its opener.
+    #[test]
+    fn a_file_with_reused_content_loses_its_opener() -> anyhow::Result<()> {
+        let tmp = hodd_test_fixture::TestDir::new()?;
+        let backend = crate::backends::LocalBackend::new(tmp.path().to_str().unwrap());
+        let repo = crate::Repository::new(&crate::RepositoryOptions::default(), Arc::new(backend))
+            .init(
+                "test",
+                &crate::KeyOptions::cheap_kdf(),
+                &crate::ConfigOptions::default(),
+            )?
+            .to_indexed_ids()?;
+        let mut previous = file_with_inode(1);
+        previous.content = Some(Vec::new());
+        let mut parent = parent_over(Tree {
+            nodes: vec![previous],
+        });
+        for (inode, opens) in [(1, false), (2, true)] {
+            let item = TreeType::Other((PathBuf::from("/"), file_with_inode(inode), Some(())));
+            let diagnostics = crate::diagnostics::Recorded::default();
+            let found = parent.process(repo.dbe(), repo.index(), item, &diagnostics)?;
+            let TreeType::Other((_, _, (open, _))) = found else {
+                anyhow::bail!("expected the file");
+            };
+            assert_eq!(open.is_some(), opens, "inode {inode}");
+        }
+        Ok(())
+    }
+
     /// A directory without a parent tree, and one nested in it, each get a frame:
     /// leaving them restores the enclosing tree, so a later sibling still
     /// matches. One extra exit is an error.
@@ -660,7 +692,7 @@ mod tests {
         let (be, index) = (repo.dbe(), repo.index());
         let item = |name: &str| {
             TreeType::NewTree((
-                std::path::PathBuf::from(name),
+                PathBuf::from(name),
                 Node::new_node(OsStr::new(name), NodeType::Dir, Metadata::default()),
                 OsString::from(name),
             ))
@@ -749,7 +781,7 @@ mod tests {
                 nodes: vec![dir.clone()],
             });
             let diagnostics = crate::diagnostics::Recorded::default();
-            let path = std::path::PathBuf::from("/src/a");
+            let path = PathBuf::from("/src/a");
             let item = TreeType::NewTree((path.clone(), dir, OsString::from("a")));
             let found = parent.process::<()>(repo.dbe(), &index, item, &diagnostics)?;
             assert!(matches!(

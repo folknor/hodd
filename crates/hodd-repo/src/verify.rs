@@ -798,8 +798,8 @@ fn check_failure(fault: Fault, source: &Source, failure: &ArchiveFailure) -> Res
                     );
                     raced += usize::from(pull > first_stop);
                 }
-                // The ordered map serializes input pulls. At most one can be
-                // between its stop check and next() when another thread sees the stop.
+                // One thread pulls the source. It can be between its stop check and
+                // next() when another thread sees the stop.
                 ensure!(
                     raced <= 1,
                     "source pulled {raced} entries after the stop was observed"

@@ -114,7 +114,7 @@ impl WalkNoteKind {
 /// Where the walk reports every note, one call per item, as it is raised. Required, like
 /// hodd-repo's `BackupDiagnostics`: notes are product output. What is kept (a full log,
 /// counts, samples for status) is the sink's decision, not the walk's. Run-level notes
-/// have no path. Called from the archive's reader threads.
+/// have no path. Called from the archive's walk thread.
 pub trait NoteSink: Send + Sync {
     fn note(&self, kind: WalkNoteKind, path: Option<&Path>, detail: &str);
 }
@@ -343,8 +343,9 @@ fn io_error(original: &Path, read: &Path, during: &str, e: io::Error) -> Box<Rus
 /// sorted listing, so handles grow with depth and listing memory with the active frames'
 /// sizes; one wide directory, or several wide ancestors at once, can dominate. Sorted
 /// traversal needs ordered entries, and an in-memory listing per level is this walker's
-/// choice for that. Handles pinned by files queued to the archiver (each `BackupFile`
-/// holds its parent's `Dir`) are bounded by hodd-repo's fixed read-ahead window.
+/// choice for that. A file waiting to be opened (each `BackupFile` holds its parent's
+/// `Dir`) keeps that handle after the walk has left the directory: at most
+/// [`hodd_repo::MAX_UNOPENED_ENTRIES`] of them.
 struct Frame {
     original: PathBuf,
     read: PathBuf,

@@ -38,6 +38,24 @@ use crate::units::MIB_USIZE;
 /// Readahead and packer input exchange payloads directly with the receiver.
 pub(crate) const RENDEZVOUS_CAPACITY: usize = 0;
 
+/// Entries queued after the source walk, and again after the parent match.
+///
+/// Neither then waits for the other or for a file reader over a short run of slow steps.
+/// Sixteen did as well as 64 in every workload measured, and one queue without the other
+/// lost up to a third.
+///
+/// The entries carry no file content. The largest things they hold are a node's security
+/// descriptor and, after the parent match, a copy of the matched file's chunk ids: 32 bytes
+/// for each chunk of the file. The parent tree the ids were copied from may be gone by then.
+pub(crate) const WALK_QUEUE: usize = 16;
+
+/// The most entries of a source that wait to be opened.
+///
+/// Each of the two walk stages has its queue and one entry in hand, and each file reader has
+/// one. An entry may hold a handle of its directory through its
+/// [`ReadSourceEntry::open`](crate::ReadSourceEntry).
+pub const MAX_UNOPENED_ENTRIES: usize = 2 * (WALK_QUEUE + 1) + super::MAX_FILE_READERS;
+
 /// Retained serialized trees available to repair failed parent reads. Retaining every
 /// rebuilt tree could hold all of a backup's metadata in memory.
 pub(crate) const MAX_SKIPPED_TREE_BYTES: usize = 64 * MIB_USIZE;

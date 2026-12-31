@@ -78,17 +78,19 @@ impl<'s> Pipeline<'s, '_> {
         }));
     }
 
-    /// A single sender-held item and no queue. A failed handoff ends the
+    /// Runs `input` on its own thread, ahead of the consumer by `queue` items and the one
+    /// the producer holds while it waits to hand it over. A failed handoff ends the
     /// producer even for an infinite input.
     pub(crate) fn readahead<I>(
         &mut self,
         mut input: I,
+        queue: usize,
     ) -> impl Iterator<Item = I::Item> + Send + 's + use<'s, I>
     where
         I: Iterator + Send + 's,
         I::Item: Send + 's,
     {
-        let (tx, rx) = sync_channel(crate::parallelism::budget::RENDEZVOUS_CAPACITY);
+        let (tx, rx) = sync_channel(queue);
         self.spawn(move |stop| {
             while !stop.requested() {
                 let Some(item) = input.next() else { break };
@@ -103,7 +105,9 @@ impl<'s> Pipeline<'s, '_> {
     /// Each worker owns one slot from before pulling input through ordered
     /// yield. Announce the slot under the input lock, then transform outside
     /// it. Only the consumer can release the slot. Thus the order queue can
-    /// never fill beyond the worker count, even with a stalled head. `yielded` sees each
+    /// never fill beyond the worker count, even with a stalled head. A slow input keeps
+    /// every idle worker waiting and the pulling one from its transform, so it belongs
+    /// behind a [`Self::readahead`]. `yielded` sees each
     /// result as the consumer takes it, before its slot is released.
     pub(crate) fn ordered_map<I, F, T>(
         &mut self,
@@ -175,6 +179,7 @@ mod tests {
     use anyhow::Result;
 
     use super::*;
+    use crate::parallelism::budget::RENDEZVOUS_CAPACITY;
 
     const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -223,7 +228,7 @@ mod tests {
                 },
                 identity,
             );
-            let output = pipeline.readahead(map);
+            let output = pipeline.readahead(map, RENDEZVOUS_CAPACITY);
             for _ in 1..4 {
                 tail.recv_timeout(TIMEOUT)?;
             }
@@ -261,7 +266,7 @@ mod tests {
             }
         });
         run(&Cancel::default(), None, |pipeline| -> Result<()> {
-            let mut output = pipeline.readahead(input);
+            let mut output = pipeline.readahead(input, RENDEZVOUS_CAPACITY);
             assert_eq!(output.next(), Some(0));
             wait.recv_timeout(TIMEOUT)?;
             drop(output);
@@ -273,6 +278,29 @@ mod tests {
         Ok(())
     }
 
+    /// The producer fills its queue and then holds one more item, without a consumer.
+    #[test]
+    fn a_readahead_stops_at_its_queue() -> Result<()> {
+        let pulls = AtomicUsize::new(0);
+        let (pulled, wait) = sync_channel(100);
+        let input = (0..100).inspect(|_| {
+            _ = pulls.fetch_add(1, Ordering::SeqCst);
+            assert!(pulled.send(()).is_ok());
+        });
+        run(&Cancel::default(), None, |pipeline| -> Result<()> {
+            let output = pipeline.readahead(input, 3);
+            for _ in 0..4 {
+                wait.recv_timeout(TIMEOUT)?;
+            }
+            // Time for a fifth pull, which a longer queue would let through.
+            assert!(wait.recv_timeout(Duration::from_millis(50)).is_err());
+            drop(output);
+            Ok(())
+        })?;
+        assert_eq!(pulls.load(Ordering::SeqCst), 4);
+        Ok(())
+    }
+
     #[test]
     fn dropping_output_disconnects_composed_stages() {
         let pulls = AtomicUsize::new(0);
@@ -280,10 +308,10 @@ mod tests {
             _ = pulls.fetch_add(1, Ordering::SeqCst);
         });
         run(&Cancel::default(), None, |pipeline| {
-            let input = pipeline.readahead(input);
+            let input = pipeline.readahead(input, RENDEZVOUS_CAPACITY);
             let map =
                 pipeline.ordered_map(input, NonZeroUsize::new(2).unwrap(), identity, identity);
-            assert_eq!(pipeline.readahead(map).next(), Some(0));
+            assert_eq!(pipeline.readahead(map, RENDEZVOUS_CAPACITY).next(), Some(0));
         });
         // One consumed, one at each readahead and two in the map. A
         // worker racing disconnect may have started another input pull.

@@ -5,13 +5,17 @@ pub(crate) mod tree;
 pub(crate) mod tree_archiver;
 
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::{
     DataId,
     observe::{Stage, Work},
-    parallelism::Parallelism,
+    parallelism::{
+        Parallelism,
+        budget::{RENDEZVOUS_CAPACITY, WALK_QUEUE},
+    },
 };
 
 use crate::{
@@ -19,11 +23,13 @@ use crate::{
         expected::ExpectedFiles,
         file_archiver::{FileArchiver, FileError},
         parent::Parent,
-        tree::TreeIterator,
+        tree::{TreeIterator, TreeType},
         tree_archiver::TreeArchiver,
     },
     backend::{
-        ReadSource, ReadSourceEntry, ReadSourceError, decrypt::DecryptFullBackend, node::NodeType,
+        ReadSource, ReadSourceEntry, ReadSourceError,
+        decrypt::DecryptFullBackend,
+        node::{Node, NodeType},
     },
     blob::{
         BlobType,
@@ -59,11 +65,7 @@ fn report_source_error(
 /// its directory and reports it by `directory/name`), and a file brings its reader. A
 /// violation stops the backup with an internal error rather than dropping the entry.
 /// The check runs before the parent comparison, so a matching parent cannot hide it.
-fn check_entry_contract(
-    path: &std::path::Path,
-    node: &crate::backend::node::Node,
-    has_reader: bool,
-) -> RusticResult<()> {
+fn check_entry_contract(path: &std::path::Path, node: &Node, has_reader: bool) -> RusticResult<()> {
     let violation = if path.file_name() != Some(&*node.name()) {
         "Source entry `{path}` does not end in its node's name."
     } else if node.node_type == NodeType::File && !has_reader {
@@ -102,6 +104,47 @@ pub(crate) fn check_path_prefix(path: &std::path::Path) -> RusticResult<()> {
     Ok(())
 }
 
+/// Turns a source item into the directory it belongs to, its node and its opener. `None` leaves
+/// it out: a scan failure is reported, and an entry against the walk contract stops the backup.
+fn place_entry<O>(
+    item: Result<ReadSourceEntry<O>, ReadSourceError>,
+    diagnostics: &dyn BackupDiagnostics,
+    errors: &AtomicU64,
+    cancel: &Cancel,
+) -> Option<(PathBuf, Node, Option<O>)> {
+    let ReadSourceEntry { path, node, open } = match item {
+        Ok(entry) => entry,
+        Err(ReadSourceError { path, error }) => {
+            report_source_error(diagnostics, errors, &path, SourceStage::Scan, &error);
+            return None;
+        }
+    };
+    if let Err(err) = check_path_prefix(&path) {
+        report_source_error(diagnostics, errors, &path, SourceStage::Scan, &err);
+        return None;
+    }
+    let directory = if node.is_dir() {
+        path
+    } else if let Some(parent) = path.parent() {
+        if let Err(err) = check_entry_contract(&path, &node, open.is_some()) {
+            cancel.fail(err);
+            return None;
+        }
+        parent.to_path_buf()
+    } else {
+        // Other ReadSource implementations can supply an invalid non-directory root.
+        cancel.fail(
+            RusticError::new(
+                ErrorKind::InvalidInput,
+                "Source entry `{path}` has no parent directory.",
+            )
+            .attach_context("path", path.display().to_string()),
+        );
+        return None;
+    };
+    Some((directory, node, open))
+}
+
 /// Stops pulling from a stage when the backup has been cancelled.
 fn until_cancelled<I: Iterator>(
     cancel: &Cancel,
@@ -110,10 +153,6 @@ fn until_cancelled<I: Iterator>(
     let cancel = cancel.clone();
     std::iter::from_fn(move || if cancel.is_set() { None } else { iter.next() })
 }
-
-#[derive(thiserror::Error, Debug, displaydoc::Display)]
-/// Tree stack empty
-pub(crate) struct TreeStackEmptyError;
 
 /// The `Archiver` is responsible for archiving files and trees.
 /// It will read the file, chunk it, and write the chunks to the backend.
@@ -262,7 +301,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     }
 
     /// Has the summary say how many of `files` the snapshot's tree does not hold.
-    pub(crate) fn expect_files(&mut self, files: &[(std::path::PathBuf, u64)]) {
+    pub(crate) fn expect_files(&mut self, files: &[(PathBuf, u64)]) {
         self.tree_archiver.expected = ExpectedFiles::new(files);
     }
 
@@ -327,67 +366,32 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         let readers = self.file_readers;
         let result = crate::pipeline::run(&cancel, None, |pipeline| -> Result<(), Cancelled> {
             let entries = until_cancelled(&cancel, src.entries());
-            let path_cancel = cancel.clone();
-            let iter = entries.filter_map(move |item| match item {
-                Err(ReadSourceError { path, error }) => {
-                    report_source_error(diagnostics, error_count, &path, SourceStage::Scan, &error);
-                    None
-                }
-                Ok(ReadSourceEntry { path, node, open }) => {
-                    if let Err(err) = check_path_prefix(&path) {
-                        report_source_error(
-                            diagnostics,
-                            error_count,
-                            &path,
-                            SourceStage::Scan,
-                            &err,
-                        );
-                        return None;
-                    }
-                    let directory = if node.is_dir() {
-                        path
-                    } else if let Some(parent) = path.parent() {
-                        if let Err(err) = check_entry_contract(&path, &node, open.is_some()) {
-                            path_cancel.fail(err);
-                            return None;
-                        }
-                        parent.to_path_buf()
-                    } else {
-                        // Other ReadSource implementations can supply an invalid non-directory root.
-                        path_cancel.fail(
-                            RusticError::new(
-                                ErrorKind::InvalidInput,
-                                "Source entry `{path}` has no parent directory.",
-                            )
-                            .attach_context("path", path.display().to_string()),
-                        );
-                        return None;
-                    };
-                    Some((directory, node, open))
-                }
-            });
+            let entry_cancel = cancel.clone();
+            let iter = entries
+                .filter_map(move |item| place_entry(item, diagnostics, error_count, &entry_cancel));
             // handle beginning and ending of trees
             let order_cancel = cancel.clone();
             let iter = TreeIterator::new(iter)
                 .map_while(move |item| item.map_err(|err| order_cancel.fail(err.into())).ok());
 
-            // Parent follows the walk before file reads. TreeArchiver follows the
-            // same markers after file reads, when it can assemble completed nodes.
-            // The ordered map preserves marker order, and FileArchiver only errors
-            // on file entries, so dropping those errors preserves marker balance.
+            // The walk is serial, and so is the match against the parent, which reads the
+            // parent's trees from the repository. A thread and a queue for each let them
+            // overlap each other and the file reads. In the file readers' input they would
+            // run one after the other, each taking a reader away from its file.
+            let iter = pipeline.readahead(iter, WALK_QUEUE);
             let parent_cancel = cancel.clone();
             let (parent, be, index) = (&mut *self.parent, &self.be, self.index);
             let iter = iter.map_while(move |item| {
-                let item = parent.process(be, index, item, diagnostics);
-                item.map_err(|err| {
-                    parent_cancel.fail(RusticError::with_source(
-                        ErrorKind::Internal,
-                        "The backup walk closed a directory it had not opened.",
-                        err,
-                    ));
-                })
-                .ok()
+                // The backup may have stopped while this waited for the item.
+                if parent_cancel.is_set() {
+                    return None;
+                }
+                parent
+                    .process(be, index, item, diagnostics)
+                    .map_err(|err| parent_cancel.fail(err))
+                    .ok()
             });
+            let iter = pipeline.readahead(iter, WALK_QUEUE);
             let observer = cancel.observer();
             let iter = iter.map(move |item| Work::track(observer, Stage::Files, item, 0));
             // archive files in parallel
@@ -396,29 +400,39 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
                 readers,
                 |item| {
                     item.run(
-                        |item| self.file_archiver.process(item, diagnostics),
+                        |item| match item {
+                            TreeType::NewTree(dir) => TreeType::NewTree(dir),
+                            TreeType::EndTree => TreeType::EndTree,
+                            TreeType::Other(entry) => {
+                                TreeType::Other(self.file_archiver.process(entry, diagnostics))
+                            }
+                        },
                         file_output_bytes,
                     )
                 },
                 Work::yielded,
             );
-            let iter = pipeline.readahead(iter).map(Work::consume);
-            iter.filter_map(|item| match item {
-                Ok(item) => Some(item),
-                // not a property of the file: the cause is recorded in `cancel`
-                Err(FileError::Cancelled) => None,
-                Err(FileError::Source { path, error }) => {
-                    report_source_error(
-                        diagnostics,
-                        error_count,
-                        &path,
-                        SourceStage::Archival,
-                        &error,
-                    );
-                    None
-                }
-            })
-            .try_for_each(|item| {
+            let mut iter = pipeline
+                .readahead(iter, RENDEZVOUS_CAPACITY)
+                .map(Work::consume);
+            iter.try_for_each(|item| {
+                let item = match item {
+                    TreeType::NewTree(dir) => TreeType::NewTree(dir),
+                    TreeType::EndTree => TreeType::EndTree,
+                    TreeType::Other(Ok(entry)) => TreeType::Other(entry),
+                    // not a property of the file: the cause is recorded in `cancel`
+                    TreeType::Other(Err(FileError::Cancelled)) => return Err(Cancelled),
+                    TreeType::Other(Err(FileError::Source { path, error })) => {
+                        report_source_error(
+                            diagnostics,
+                            error_count,
+                            &path,
+                            SourceStage::Archival,
+                            &error,
+                        );
+                        return Ok(());
+                    }
+                };
                 if cancel.is_set() {
                     return Err(Cancelled);
                 }
@@ -537,9 +551,11 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
 }
 
 /// The bytes a file stage result holds for the observer: its content list.
-fn file_output_bytes(item: &Result<tree_archiver::TreeItem, FileError>) -> usize {
+fn file_output_bytes<U>(
+    item: &TreeType<Result<tree_archiver::FinishedEntry, FileError>, U>,
+) -> usize {
     match item {
-        Ok(tree::TreeType::Other((_, node, _))) => node
+        TreeType::Other(Ok((_, node, _))) => node
             .content
             .as_ref()
             .map_or(0, |ids| ids.capacity() * size_of::<DataId>()),
@@ -552,7 +568,7 @@ mod tests {
     use std::{
         ffi::OsString,
         io::Cursor,
-        path::{Path, PathBuf},
+        path::Path,
         sync::{
             Arc, Mutex,
             atomic::AtomicUsize,
@@ -585,7 +601,7 @@ mod tests {
         KeyOptions, ReadBackend, Repository, RepositoryOptions, SnapshotOptions, WriteBackend,
         backend::{
             decrypt::{DecryptReadBackend, DecryptWriteBackend, ListedFile},
-            node::{Metadata, Node, NodeType},
+            node::Metadata,
         },
         backends::LocalBackend,
         blob::packer::PACK_WRITER_QUEUE,
@@ -732,7 +748,7 @@ mod tests {
         }
     }
 
-    const FAILURE_TEST_FILES: usize = 64;
+    const FAILURE_TEST_FILES: usize = 128;
     const FAILURE_TEST_FILE_BYTES: usize = 16 * 1024;
     const FAILURE_TEST_PACK_BYTES: usize = 64 * 1024;
     const FILES_PER_PACK: usize =
@@ -812,8 +828,8 @@ mod tests {
         );
         // Count completed packs, the failed write, the writer queue and the pack
         // being assembled. Each input is one blob. Beyond the pack assembly there
-        // are two ordered windows, three handoffs in the data packer, and one
-        // entry looked ahead by the tree iterator.
+        // are two ordered windows, three handoffs in the data packer, and the
+        // two walk stages with their queues.
         assert!(pulled >= (completed_packs + 1) * FILES_PER_PACK);
         if distinct < FAILURE_TEST_FILES {
             // The callback runs before the stop flag is set. Snapshot the
@@ -824,7 +840,9 @@ mod tests {
             let max_pulled = (completed_packs + 1 + PACK_WRITER_QUEUE + 1) * FILES_PER_PACK
                 + widths.file_readers.get()
                 + widths.data_compressors.get()
-                + 4;
+                + 3
+                + 2 * (WALK_QUEUE + 1);
+            assert!(max_pulled < FAILURE_TEST_FILES);
             assert!(
                 pulled <= max_pulled,
                 "{pulled} entries pulled, limit {max_pulled}"
@@ -872,9 +890,7 @@ mod tests {
     /// source only repeats data, so no later pack is submitted that could notice it.
     #[test]
     fn a_failed_last_pack_write_stops_the_backup() -> anyhow::Result<()> {
-        // TreeIterator looks one entry ahead before yielding the last file in
-        // the first pack, so keep that additional entry ahead of the gate.
-        assert_backup_stops(FILES_PER_PACK + 1, 0)
+        assert_backup_stops(FILES_PER_PACK, 0)
     }
 
     #[test]
@@ -1351,6 +1367,151 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Default)]
+    struct Openers {
+        live: usize,
+        most: usize,
+        panicked: bool,
+    }
+
+    type SharedOpeners = Arc<(Mutex<Openers>, std::sync::Condvar)>;
+
+    /// The opener of an empty file, counted from when the walk gives it out until it is used or
+    /// dropped.
+    struct CountedOpener(SharedOpeners);
+
+    impl CountedOpener {
+        fn new(openers: &SharedOpeners) -> Self {
+            let mut state = openers.0.lock().unwrap();
+            state.live += 1;
+            state.most = state.most.max(state.live);
+            drop(state);
+            openers.1.notify_all();
+            Self(openers.clone())
+        }
+    }
+
+    impl Drop for CountedOpener {
+        fn drop(&mut self) {
+            // Also while a failed assertion unwinds.
+            let mut state = self
+                .0
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.live -= 1;
+        }
+    }
+
+    impl crate::ReadSourceOpen for CountedOpener {
+        type Reader = std::io::Empty;
+
+        /// Waits until the stages before the file readers are full or the walk has panicked, and
+        /// then a moment for an entry too many.
+        fn open(self) -> RusticResult<Self::Reader> {
+            let (state, changed) = &*self.0;
+            let full = |s: &mut Openers| s.most < crate::MAX_UNOPENED_ENTRIES && !s.panicked;
+            let (state, timeout) = changed
+                .wait_timeout_while(state.lock().unwrap(), Duration::from_secs(60), full)
+                .unwrap();
+            assert!(!timeout.timed_out(), "only {} entries waited", state.most);
+            let more = |s: &mut Openers| s.most <= crate::MAX_UNOPENED_ENTRIES && !s.panicked;
+            drop(changed.wait_timeout_while(state, Duration::from_millis(50), more));
+            Ok(std::io::empty())
+        }
+    }
+
+    /// Empty files in one directory. The walk panics instead of giving out the file `panic_at`.
+    struct CountedSource {
+        panic_at: Option<usize>,
+        openers: SharedOpeners,
+    }
+
+    impl ReadSource for CountedSource {
+        type Open = CountedOpener;
+        type Iter =
+            Box<dyn Iterator<Item = Result<ReadSourceEntry<Self::Open>, ReadSourceError>> + Send>;
+
+        fn roots(&self) -> &[PathBuf] {
+            &SRC[..]
+        }
+
+        fn entries(&self) -> Self::Iter {
+            let (panic_at, openers) = (self.panic_at, self.openers.clone());
+            let files = 2 * crate::MAX_UNOPENED_ENTRIES;
+            below_src((0..files).map(move |i| {
+                if Some(i) == panic_at {
+                    openers.0.lock().unwrap().panicked = true;
+                    openers.1.notify_all();
+                    std::panic::panic_any(WALK_PANIC);
+                }
+                let name = OsString::from(format!("f{i:03}"));
+                Ok(ReadSourceEntry {
+                    path: SRC[0].join(&name),
+                    node: Node::new_node(&name, NodeType::File, Metadata::default()),
+                    open: Some(CountedOpener::new(&openers)),
+                })
+            }))
+        }
+    }
+
+    const WALK_PANIC: &str = "scripted walk panic";
+
+    fn archive_counted(source: &CountedSource) -> anyhow::Result<SnapshotFile> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let repo = new_repo(&dir);
+        let diagnostics = crate::diagnostics::Recorded::default();
+        let snap = crate::commands::backup::prepare_archive(
+            &repo,
+            &BackupOptions::default(),
+            None,
+            None,
+            Parallelism::for_cores(4),
+        )?
+        .run(
+            source,
+            SnapshotOptions::default().to_snapshot()?,
+            &diagnostics,
+        )
+        .0?;
+        assert_eq!(diagnostics.source_errors(), []);
+        Ok(snap)
+    }
+
+    /// The walk runs ahead of files that do not open up to the bound sources are told, and no
+    /// further.
+    #[test]
+    fn the_walk_runs_ahead_of_the_readers_up_to_its_bound() -> anyhow::Result<()> {
+        let source = CountedSource {
+            panic_at: None,
+            openers: Arc::default(),
+        };
+        let snap = archive_counted(&source)?;
+        let files = 2 * crate::MAX_UNOPENED_ENTRIES as u64;
+        assert_eq!(snap.summary.unwrap().total_files_processed, files);
+        let state = source.openers.0.lock().unwrap();
+        assert_eq!((state.most, state.live), (crate::MAX_UNOPENED_ENTRIES, 0));
+        drop(state);
+        Ok(())
+    }
+
+    /// A walk that panics with every later stage full of entries: the caller gets its panic, and
+    /// no entry is left behind. No file opens before the panic, so the entries given out until
+    /// then, one less than the bound, fill every place but the one in the walk's hand.
+    #[test]
+    fn a_walk_panic_reaches_the_caller_through_full_stages() {
+        let source = CountedSource {
+            panic_at: Some(crate::MAX_UNOPENED_ENTRIES - 1),
+            openers: Arc::default(),
+        };
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            archive_counted(&source).map(|_| ())
+        }));
+        let payload = caught.expect_err("the walk panic was lost");
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&WALK_PANIC));
+        assert_eq!(source.openers.0.lock().unwrap().live, 0);
+    }
+
     /// The files at these paths, each with the bytes `x`, under a listed directory where
     /// the path has one. Before the entry at `gate.0` the walk waits for `gate.1`.
     struct GatedSource {
@@ -1409,7 +1570,7 @@ mod tests {
 
     impl Observer for SignalNext {
         fn tree_item(&self, item: &tree_archiver::TreeItem) {
-            if let tree::TreeType::Other((_, node, _)) = item
+            if let TreeType::Other((_, node, _)) = item
                 && node.name == "next.f"
             {
                 _ = self.0.lock().unwrap().send(());
@@ -1496,11 +1657,10 @@ mod tests {
                 Parallelism::for_cores(cores),
             )?;
             archiver.tree_archiver.skipped_tree_budget = 0;
-            // The tree iterator holds `next.f` back until it has the entry after it.
             // An unchanged `b` writes the tree again, which repairs `a` too.
-            let paths = vec!["a", "a/x.f", "next.f", "then.f", "b", last];
+            let paths = vec!["a", "a/x.f", "next.f", "b", last];
             let snap = archiver.archive(
-                &source(paths, Some((4, Arc::new(Mutex::new(wait))))),
+                &source(paths, Some((3, Arc::new(Mutex::new(wait))))),
                 &diagnostics,
             )?;
             assert_eq!(opened.load(Ordering::SeqCst), 1, "the gate timed out");

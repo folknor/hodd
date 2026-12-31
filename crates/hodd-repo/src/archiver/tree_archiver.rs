@@ -12,7 +12,7 @@ use crate::{
     archiver::{
         expected::ExpectedFiles,
         parent::{LiveReadFailures, ParentResult},
-        tree::TreeType,
+        tree::{TreeType, Unbalanced},
     },
     backend::{decrypt::DecryptWriteBackend, node::Node},
     blob::{
@@ -27,7 +27,11 @@ use crate::{
 
 use crate::parallelism::budget::MAX_SKIPPED_TREE_BYTES;
 
-pub(crate) type TreeItem = TreeType<(ParentResult<()>, u64), ParentResult<TreeId>>;
+/// A finished entry that is not a directory: the directory it is in, its node, the result of its
+/// parent search, and the bytes of content it stands for.
+pub(crate) type FinishedEntry = (PathBuf, Node, (ParentResult<()>, u64));
+
+pub(crate) type TreeItem = TreeType<FinishedEntry, ParentResult<TreeId>>;
 
 /// Assembles the snapshot's trees from the walk's tree markers and finished nodes, and
 /// packs each tree the index does not already hold (or that this backup could not read
@@ -140,7 +144,7 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
     ///
     /// # Errors
     ///
-    /// * If the tree stack is empty (an internal error).
+    /// * If the item closes a directory that is not open (an internal error).
     /// * Any error of finishing a tree; see `backup_tree`.
     pub(crate) fn add(&mut self, item: TreeItem) -> RusticResult<()> {
         if let Some(observer) = self.cancel.observer() {
@@ -154,9 +158,8 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
                 self.stack.push((path, node, parent, tree));
             }
             TreeType::EndTree => {
-                let (path, mut node, parent, tree) = self.stack.pop().ok_or_else(|| {
-                    RusticError::new(ErrorKind::Internal, "Tree stack is empty.").ask_report()
-                })?;
+                let (path, mut node, parent, tree) =
+                    self.stack.pop().ok_or(Unbalanced::NotOpened)?;
 
                 // save tree
                 trace!("finishing {}", path.display());
@@ -326,6 +329,7 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
     ///
     /// # Errors
     ///
+    /// * If a directory is still open (an internal error).
     /// * Any error of finishing the root tree; see `backup_tree`.
     /// * [`Cancel::stopped`] if the tree packer has stopped; the cause is in the [`Cancel`].
     ///
@@ -342,6 +346,10 @@ impl<'a, I: ReadGlobalIndex> TreeArchiver<'a, I> {
         mut self,
         parent_tree: Option<TreeId>,
     ) -> RusticResult<(TreeId, SnapshotSummary, Vec<TreeId>)> {
+        // The root tree would lack every directory still on the stack.
+        if !self.stack.is_empty() {
+            return Err(Unbalanced::LeftOpen.into());
+        }
         let parent = parent_tree.map_or(ParentResult::NotFound, ParentResult::Matched);
         let id = self.backup_tree(&PathBuf::new(), &parent)?;
         let unrepaired = self.repair_skipped_failures()?;
@@ -387,7 +395,10 @@ mod tests {
     use super::*;
     use crate::{
         ConfigOptions, Credentials, KeyOptions, Repository, RepositoryOptions,
-        archiver::parent::Parent, backends::LocalBackend, index::ReadIndex,
+        archiver::parent::Parent,
+        backend::node::{Metadata, NodeType},
+        backends::LocalBackend,
+        index::ReadIndex,
         index::indexer::Indexer,
     };
 
@@ -409,6 +420,47 @@ mod tests {
             ..Node::default()
         });
         assert!(sort_tree_nodes(&mut tree, Path::new("root")).is_err());
+        Ok(())
+    }
+
+    /// A walk whose markers do not pair up never becomes a snapshot tree.
+    #[test]
+    fn an_unbalanced_walk_is_refused() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let (_, repo) = test_repo(dir.path())?;
+        for (markers, expected) in [
+            (vec![false], Unbalanced::NotOpened),
+            (vec![true, false, false], Unbalanced::NotOpened),
+            (vec![true], Unbalanced::LeftOpen),
+        ] {
+            let be = repo.dbe().clone();
+            let mut archiver = TreeArchiver::new(
+                be.clone(),
+                repo.index(),
+                Indexer::new(be).into_shared(),
+                repo.config(),
+                SnapshotSummary::default(),
+                LiveReadFailures::default(),
+                Cancel::default(),
+                NonZeroUsize::MIN,
+            )?;
+            let added = markers.iter().try_for_each(|open| {
+                archiver.add(if *open {
+                    let node = Node::new_node("a".as_ref(), NodeType::Dir, Metadata::default());
+                    TreeType::NewTree((PathBuf::from("a"), node, ParentResult::NotFound))
+                } else {
+                    TreeType::EndTree
+                })
+            });
+            let Err(err) = added.and_then(|()| archiver.finalize(None)) else {
+                anyhow::bail!("accepted {markers:?}");
+            };
+            assert_eq!(err.kind(), ErrorKind::Internal);
+            assert_eq!(
+                err.to_string(),
+                Box::<RusticError>::from(expected).to_string()
+            );
+        }
         Ok(())
     }
 
@@ -605,12 +657,7 @@ mod tests {
         use std::ffi::OsStr;
 
         use crate::{
-            BackendFile, FileType, WriteBackend,
-            backend::{
-                decrypt::DecryptReadBackend,
-                node::{Metadata, NodeType},
-            },
-            blob::BlobId,
+            BackendFile, FileType, WriteBackend, backend::decrypt::DecryptReadBackend, blob::BlobId,
         };
 
         let dir = hodd_test_fixture::TestDir::new()?;

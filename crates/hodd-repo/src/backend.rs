@@ -1103,6 +1103,10 @@ pub trait ReadSource: Sync + Send {
     /// roots: an entry whose directory did not come before it stops the backup. Sibling
     /// order is free: the parent
     /// looks nodes up by name, and tree serialization orders decoded names by bytes.
+    ///
+    /// One thread at a time runs the iterator, ahead of the files being read: up to
+    /// [`MAX_UNOPENED_ENTRIES`](crate::MAX_UNOPENED_ENTRIES) entries it gave out wait to be
+    /// opened. What an entry's `open` holds is held that many times.
     fn entries(&self) -> Self::Iter;
 }
 

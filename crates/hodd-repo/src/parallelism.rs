@@ -35,6 +35,9 @@ pub(crate) mod budget;
 /// continues after a client times out.
 pub(crate) const METADATA_READS: usize = 4;
 
+/// The most files read and chunked at once.
+const MAX_FILE_READERS: usize = 3;
+
 /// The thread count of every parallel stage. See the module documentation.
 ///
 /// The caps are deliberately fixed, not operator settings: only typed config keys are
@@ -76,7 +79,11 @@ impl Parallelism {
         let cores = cores.max(1);
         // Move one data slot from compression to chunking on hosts with
         // four or more cores. The combined cap is six payload slots.
-        let file_readers = if cores >= 4 { 3 } else { cores.min(2) };
+        let file_readers = if cores >= 4 {
+            MAX_FILE_READERS
+        } else {
+            cores.min(2)
+        };
         Self {
             cores,
             file_readers: NonZeroUsize::new(file_readers).unwrap_or(NonZeroUsize::MIN),

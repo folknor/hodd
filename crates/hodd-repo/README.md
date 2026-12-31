@@ -545,8 +545,12 @@ in this directory, copied from upstream). hodd's changes are under the same term
   In `pipeline.rs`, each file reader or compressor
   reserves one slot before pulling input and announces it in input order.
   The slot stays occupied until ordered yield, even if later results finish
-  first. Yield proceeds independently of further input. Each readahead holds
-  one item at a rendezvous and stops on cancellation or a failed handoff.
+  first. Yield proceeds independently of further input. Each readahead runs its
+  input on a thread of its own and stops on cancellation or a failed handoff.
+  The source walk and the match against the parent, which reads the parent's trees,
+  each run in one with a short queue (`WALK_QUEUE`), so that they overlap each other and
+  the file reads. `MAX_UNOPENED_ENTRIES` is the most entries of a source that wait to
+  be opened. Every other readahead holds one item at a rendezvous.
   Packer ingress also uses a rendezvous. The pack writer queues one pack.
   Worker panics stop sibling stages and propagate with their original payload
   through the joins.
@@ -566,7 +570,9 @@ in this directory, copied from upstream). hodd's changes are under the same term
 - A backup records its parent in `parent`/`parents` only if the parent's root tree was
   read. If the root cannot be loaded, the backup reads every file and records no parent.
   Directories without a parent tree still take part in the walk's frame stack. A walk
-  that closes a directory it never opened stops the backup with an internal error.
+  that closes a directory it never opened, or ends within one, stops the backup with an
+  internal error. A file that fails keeps its place in the stream, so it cannot take the
+  beginning or end of a directory with it.
 - Pack age uses a monotonic timer so wall-clock changes do not affect pack rotation.
   The pack and index ages are checked on admission, not by a timer. The summary's
   `backup_duration` (from `Archiver::with_cancel`) and `total_duration` (from

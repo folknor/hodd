@@ -395,7 +395,7 @@ impl Packer {
                 };
                 let status = crate::pipeline::run(&cancel, Some(&aborted), |pipeline| {
                     let iter = pipeline
-                        .readahead(rx.into_iter())
+                        .readahead(rx.into_iter(), RENDEZVOUS_CAPACITY)
                         // An early skip before compression. `add_raw` makes the decision;
                         // a blob admitted after this check is dropped there.
                         .filter(|(_, id)| {
@@ -404,7 +404,7 @@ impl Packer {
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .contains(id)
                         });
-                    let iter = pipeline.readahead(iter);
+                    let iter = pipeline.readahead(iter, RENDEZVOUS_CAPACITY);
                     let iter = iter.map(|item: (Bytes, BlobId)| {
                         let bytes = item.0.len();
                         Work::track(cancel.observer(), stage, item, bytes)
@@ -420,7 +420,9 @@ impl Packer {
                         },
                         Work::yielded,
                     );
-                    let mut output = pipeline.readahead(iter).map(Work::consume);
+                    let mut output = pipeline
+                        .readahead(iter, RENDEZVOUS_CAPACITY)
+                        .map(Work::consume);
                     output.try_for_each(|item: Result<_, Cancelled>| -> Result<(), Cancelled> {
                         // a dropped packer discards what is still in its pipeline
                         if aborted.load(Ordering::SeqCst) {

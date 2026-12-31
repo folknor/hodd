@@ -2,9 +2,8 @@ use std::{io::Read, num::NonZeroUsize};
 
 use crate::{
     archiver::{
-        parent::{ItemWithParent, ParentResult},
-        tree::TreeType,
-        tree_archiver::TreeItem,
+        parent::{EntryWithParent, ParentResult},
+        tree_archiver::FinishedEntry,
         until_cancelled,
     },
     backend::{ReadSourceOpen, decrypt::DecryptWriteBackend, node::Node},
@@ -124,15 +123,16 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
         })
     }
 
-    /// Processes the given item.
+    /// Archives the content of one entry. Directory markers never come here, so a file that
+    /// fails cannot take one with it.
     ///
     /// # Type Parameters
     ///
-    /// * `O` - The type of the tree item.
+    /// * `O` - The type that opens a file.
     ///
     /// # Arguments
     ///
-    /// * `item` - The item to process.
+    /// * `entry` - The entry to process.
     /// * `diagnostics` - Receives a file whose read length differed from its stat, or whose
     ///   chunks the index lists with a wrong length.
     ///
@@ -144,77 +144,71 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
     ///
     /// # Returns
     ///
-    /// The processed item.
+    /// The finished entry.
     pub(crate) fn process<O: ReadSourceOpen>(
         &self,
-        item: ItemWithParent<Option<O>>,
+        entry: EntryWithParent<O>,
         diagnostics: &dyn BackupDiagnostics,
-    ) -> Result<TreeItem, FileError> {
-        Ok(match item {
-            TreeType::NewTree(item) => TreeType::NewTree(item),
-            TreeType::EndTree => TreeType::EndTree,
-            TreeType::Other((dir, node, (open, parent))) => {
-                let (node, filesize) = if !node.is_file() {
-                    (node, 0)
-                } else if matches!(parent, ParentResult::Matched(())) {
-                    let size = node.meta.size;
-                    (node, size)
-                } else {
-                    if self.cancel.is_set() {
-                        return Err(FileError::Cancelled);
-                    }
-                    // The tree iterator carries the containing directory for files; the
-                    // walk has checked that the entry's path is `dir` plus the node name.
-                    let path = dir.join(&*node.name());
-                    let source = |error: Box<RusticError>| FileError::Source {
-                        error,
-                        path: path.clone(),
-                    };
-                    // The walk refuses a file entry without a reader before this point.
-                    let Some(open) = open else {
-                        self.cancel.fail(
-                            RusticError::new(
-                                ErrorKind::Internal,
-                                "Backup traversal did not provide a reader for source file `{path}`.",
-                            )
-                            .attach_context("path", path.display().to_string())
-                            .ask_report(),
-                        );
-                        return Err(FileError::Cancelled);
-                    };
-                    let r = open.open().map_err(|mut err| {
-                        err.overwrite_kind(ErrorKind::InputOutput);
-                        source(
-                            err.prepend_guidance_line("Failed to open source file `{path}`")
-                                .attach_context("path", path.display().to_string()),
-                        )
-                    })?;
+    ) -> Result<FinishedEntry, FileError> {
+        let (dir, node, (open, parent)) = entry;
+        if !node.is_file() {
+            return Ok((dir, node, (parent, 0)));
+        }
+        if matches!(parent, ParentResult::Matched(())) {
+            let size = node.meta.size;
+            return Ok((dir, node, (parent, size)));
+        }
+        if self.cancel.is_set() {
+            return Err(FileError::Cancelled);
+        }
+        // The walk carries the containing directory of a file, and has checked that the
+        // entry's path is `dir` plus the node name.
+        let path = dir.join(&*node.name());
+        let source = |error: Box<RusticError>| FileError::Source {
+            error,
+            path: path.clone(),
+        };
+        // The walk refuses a file entry without a reader before this point.
+        let Some(open) = open else {
+            self.cancel.fail(
+                RusticError::new(
+                    ErrorKind::Internal,
+                    "Backup traversal did not provide a reader for source file `{path}`.",
+                )
+                .attach_context("path", path.display().to_string())
+                .ask_report(),
+            );
+            return Err(FileError::Cancelled);
+        };
+        let r = open.open().map_err(|mut err| {
+            err.overwrite_kind(ErrorKind::InputOutput);
+            source(
+                err.prepend_guidance_line("Failed to open source file `{path}`")
+                    .attach_context("path", path.display().to_string()),
+            )
+        })?;
 
-                    if let Some(observer) = self.cancel.observer() {
-                        observer.file_opened();
-                    }
-                    let stat_size = node.meta.size;
-                    let (node, filesize, mismatch) = match self.backup_reader(r, node) {
-                        Ok(read) => read,
-                        Err(ReadError::Cancelled) => return Err(FileError::Cancelled),
-                        Err(ReadError::Source(err)) => {
-                            return Err(source(
-                                err.prepend_guidance_line("Error while backing up `{path}`")
-                                    .attach_context("path", path.display().to_string()),
-                            ));
-                        }
-                    };
-                    if filesize != stat_size {
-                        diagnostics.file_size_changed(&path, stat_size, filesize);
-                    }
-                    if let Some(mismatch) = mismatch {
-                        diagnostics.index_length_mismatch(&path, &mismatch);
-                    }
-                    (node, filesize)
-                };
-                TreeType::Other((dir, node, (parent, filesize)))
+        if let Some(observer) = self.cancel.observer() {
+            observer.file_opened();
+        }
+        let stat_size = node.meta.size;
+        let (node, filesize, mismatch) = match self.backup_reader(r, node) {
+            Ok(read) => read,
+            Err(ReadError::Cancelled) => return Err(FileError::Cancelled),
+            Err(ReadError::Source(err)) => {
+                return Err(source(
+                    err.prepend_guidance_line("Error while backing up `{path}`")
+                        .attach_context("path", path.display().to_string()),
+                ));
             }
-        })
+        };
+        if filesize != stat_size {
+            diagnostics.file_size_changed(&path, stat_size, filesize);
+        }
+        if let Some(mismatch) = mismatch {
+            diagnostics.index_length_mismatch(&path, &mismatch);
+        }
+        Ok((dir, node, (parent, filesize)))
     }
 
     /// Reads, chunks and packs one file. The node's size becomes the number of bytes read.
@@ -350,13 +344,13 @@ mod tests {
                 ..Metadata::default()
             };
             let node = Node::new_node(OsStr::new("entry"), node_type, meta);
-            let item = TreeType::Other((
+            let entry = (
                 dir.path().to_path_buf(),
                 node,
                 (None::<Empty>, ParentResult::Matched(())),
-            ));
-            let Ok(TreeType::Other((_, node, (ParentResult::Matched(()), bytes)))) =
-                archiver.process(item, &diagnostics)
+            );
+            let Ok((_, node, (ParentResult::Matched(()), bytes))) =
+                archiver.process(entry, &diagnostics)
             else {
                 panic!("expected a matched entry");
             };
