@@ -5,7 +5,8 @@
 //! Only the parts hodd uses are kept. The arithmetic is unchanged, so chunk boundaries stay
 //! identical to restic's for the same polynomial. Changes: the window size is the constant
 //! [`WINDOW_SIZE`] instead of a runtime parameter, the `RollingHash64` trait is gone (the
-//! methods are inherent), and unused methods and tables are dropped.
+//! methods are inherent), unused methods and tables are dropped, and the tables are a value of
+//! their own, [`RabinTables`], that every hash over the same polynomial borrows.
 
 /// Size of the rolling hash window in bytes. Part of the chunk boundaries of existing backups.
 pub(crate) const WINDOW_SIZE: usize = 64;
@@ -50,9 +51,11 @@ fn table_index(value: Polynom64) -> usize {
     usize::from(value.to_le_bytes()[0])
 }
 
-/// A rolling hash for 64 bit polynomials from Rabin, over a window of [`WINDOW_SIZE`] bytes.
-#[derive(Debug, Clone)]
-pub(crate) struct Rabin64 {
+/// What the rolling hash needs to know about its polynomial.
+///
+/// Building this takes longer than hashing a small file, so it is built once and shared.
+#[derive(Debug)]
+pub(crate) struct RabinTables {
     /// The number of bits to shift the hash right to get the byte that overflows the degree.
     polynom_shift: i32,
 
@@ -61,7 +64,12 @@ pub(crate) struct Rabin64 {
     out_table: [Polynom64; 256],
     /// Precalculated mod table: `mod[b]` is `(b << k) mod pol | (b << k)`.
     mod_table: [Polynom64; 256],
+}
 
+/// A rolling hash for 64 bit polynomials from Rabin, over a window of [`WINDOW_SIZE`] bytes.
+#[derive(Debug, Clone)]
+pub(crate) struct Rabin64<'t> {
+    tables: &'t RabinTables,
     /// The data window.
     window_data: [u8; WINDOW_SIZE],
     /// The current window index.
@@ -70,7 +78,7 @@ pub(crate) struct Rabin64 {
     pub(crate) hash: Polynom64,
 }
 
-impl Rabin64 {
+impl RabinTables {
     /// Calculates the out table, which removes the byte sliding out of the window.
     fn calculate_out_table(mod_polynom: Polynom64) -> [Polynom64; 256] {
         let mut out_table = [0; 256];
@@ -98,14 +106,24 @@ impl Rabin64 {
         mod_table
     }
 
-    /// Creates a new rolling hash for the modulo polynomial `mod_polynom`, whose degree has to
-    /// be between 8 and 56.
+    /// Creates the tables for the modulo polynomial `mod_polynom`, whose degree has to be
+    /// between 8 and 56.
     #[must_use]
-    pub(crate) fn new_with_polynom(mod_polynom: Polynom64) -> Self {
+    pub(crate) fn new(mod_polynom: Polynom64) -> Self {
         Self {
             polynom_shift: mod_polynom.degree() - 8,
             out_table: Self::calculate_out_table(mod_polynom),
             mod_table: Self::calculate_mod_table(mod_polynom),
+        }
+    }
+}
+
+impl<'t> Rabin64<'t> {
+    /// Creates a rolling hash over an empty window.
+    #[must_use]
+    pub(crate) fn new(tables: &'t RabinTables) -> Self {
+        Self {
+            tables,
             window_data: [0; WINDOW_SIZE],
             window_index: 0,
             hash: 0,
@@ -127,10 +145,10 @@ impl Rabin64 {
             };
             // The window is taken to hold zeroes, so there is nothing to take out of the hash.
             self.window_data[self.window_index] = b;
-            let mod_index = table_index(self.hash >> self.polynom_shift);
+            let mod_index = table_index(self.hash >> self.tables.polynom_shift);
             self.hash <<= 8;
             self.hash |= Polynom64::from(b);
-            self.hash ^= self.mod_table[mod_index];
+            self.hash ^= self.tables.mod_table[mod_index];
 
             self.window_index = (self.window_index + 1) & WINDOW_SIZE_MASK;
 
@@ -148,14 +166,14 @@ impl Rabin64 {
     pub(crate) fn slide(&mut self, byte: u8) {
         // Take the old value out of the window and the hash.
         let out_value = self.window_data[self.window_index];
-        self.hash ^= self.out_table[usize::from(out_value)];
+        self.hash ^= self.tables.out_table[usize::from(out_value)];
 
         // Put the new value in the window and in the hash.
         self.window_data[self.window_index] = byte;
-        let mod_index = table_index(self.hash >> self.polynom_shift);
+        let mod_index = table_index(self.hash >> self.tables.polynom_shift);
         self.hash <<= 8;
         self.hash |= Polynom64::from(byte);
-        self.hash ^= self.mod_table[mod_index];
+        self.hash ^= self.tables.mod_table[mod_index];
 
         self.window_index = (self.window_index + 1) & WINDOW_SIZE_MASK;
     }
@@ -216,8 +234,9 @@ mod tests {
             59, 169, 139, 53, 59, 55, 65, 242, 73, 60, 198, 45, 22, 56, 90, 81, 181,
         ];
 
-        let mut rabin1 = Rabin64::new_with_polynom(TEST_POLY);
-        let mut rabin2 = Rabin64::new_with_polynom(TEST_POLY);
+        let tables = RabinTables::new(TEST_POLY);
+        let mut rabin1 = Rabin64::new(&tables);
+        let mut rabin2 = Rabin64::new(&tables);
 
         // Block by block, no optimization, used raw modulo formula.
         for i in 0..data.len() {
@@ -235,8 +254,9 @@ mod tests {
     fn prefill_matches_sliding() {
         let data: Vec<u8> = (0..=u8::MAX).cycle().take(200).collect();
 
-        let mut slid = Rabin64::new_with_polynom(TEST_POLY);
-        let mut prefilled = Rabin64::new_with_polynom(TEST_POLY);
+        let tables = RabinTables::new(TEST_POLY);
+        let mut slid = Rabin64::new(&tables);
+        let mut prefilled = Rabin64::new(&tables);
         slid.reset();
         for &b in &data[..WINDOW_SIZE - 1] {
             slid.slide(b);

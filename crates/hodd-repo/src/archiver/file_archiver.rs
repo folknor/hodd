@@ -12,7 +12,7 @@ use crate::{
         BlobId, BlobType, DataId,
         packer::{Cancel, Cancelled, PackSizer, Packer, PackerStats},
     },
-    chunker::{ChunkIter, ChunkerParams},
+    chunker::DataChunker,
     crypto::hasher::hash,
     diagnostics::{BackupDiagnostics, IndexLengthMismatch},
     error::{ErrorKind, RusticError, RusticResult},
@@ -61,7 +61,7 @@ pub(crate) struct FileArchiver<'a, I: ReadGlobalIndex> {
     data_packer: Packer,
     /// The backup's stop signal, checked before each file and each chunk.
     cancel: Cancel,
-    chunker: ChunkerParams,
+    chunker: DataChunker,
     /// Length and id of the chunks the chunker cuts from a run of zeros.
     zero_chunk: (usize, DataId),
 }
@@ -80,7 +80,7 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
     /// * `index` - The index to read from.
     /// * `indexer` - The indexer to write to.
     /// * `config` - The config file.
-    /// * `chunker` - The checked repository chunker parameters.
+    /// * `chunker` - The repository's chunker, shared by all files.
     /// * `cancel` - The backup's stop signal.
     /// * `compressors` - The data packer's compression workers.
     ///
@@ -92,7 +92,7 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
         index: &'a I,
         indexer: SharedIndexer<BE>,
         config: &RepoConfig,
-        chunker: ChunkerParams,
+        chunker: DataChunker,
         cancel: Cancel,
         compressors: NonZeroUsize,
     ) -> RusticResult<Self> {
@@ -227,11 +227,9 @@ impl<'a, I: ReadGlobalIndex> FileArchiver<'a, I> {
         r: impl Read + Send + 'static,
         node: Node,
     ) -> Result<(Node, u64, Option<IndexLengthMismatch>), ReadError> {
-        let iter = ChunkIter::new(
-            self.chunker,
-            r,
-            usize::try_from(node.meta.size).unwrap_or(usize::MAX),
-        );
+        let iter = self
+            .chunker
+            .chunks(r, usize::try_from(node.meta.size).unwrap_or(usize::MAX));
         let mut chunks = Vec::new();
         let mut offset = 0;
         let mut mismatch: Option<IndexLengthMismatch> = None;

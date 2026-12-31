@@ -21,7 +21,7 @@ use crate::{
         node::{Metadata, Node, NodeType},
     },
     blob::tree::{StoredTree, Tree},
-    chunker::ChunkIter,
+    chunker::DataChunker,
     crypto::hasher::hash,
     index::{GlobalIndex, read_first},
     jiff::Timestamp,
@@ -303,6 +303,7 @@ impl Fixture {
         }
         let root = check_tree(
             harness,
+            &harness.config.chunker().for_backup()?,
             &index,
             &locations,
             &children,
@@ -505,6 +506,7 @@ fn compare_restored(_: &Path, _: &Path, _: &BTreeMap<&Path, &Entry>, _: &mut usi
 
 fn check_tree(
     harness: &Harness,
+    chunker: &DataChunker,
     index: &GlobalIndex,
     locations: &Locations,
     children: &BTreeMap<&Path, Vec<&Entry>>,
@@ -516,11 +518,12 @@ fn check_tree(
         let mut node = entry.node.clone();
         if let Some(content) = &entry.content {
             node.content = Some(check_file_chunks(
-                harness, locations, entry, content, blobs,
+                harness, chunker, locations, entry, content, blobs,
             )?);
         } else {
             node.subtree = Some(check_tree(
                 harness,
+                chunker,
                 index,
                 locations,
                 children,
@@ -552,13 +555,13 @@ fn check_tree(
 
 fn check_file_chunks(
     harness: &Harness,
+    chunker: &DataChunker,
     locations: &Locations,
     entry: &Entry,
     content: &[u8],
     blobs: &mut Blobs,
 ) -> Result<Vec<DataId>> {
-    let params = harness.config.chunker();
-    let min = params.zero_chunk_len();
+    let min = chunker.zero_chunk_len();
     let mut ids = Vec::new();
     let mut check_chunk = |chunk: &[u8]| -> Result<()> {
         // Hash the plaintext even for zero chunks, independently of the archive's shortcut.
@@ -587,7 +590,7 @@ fn check_file_chunks(
         }
     } else {
         let mut remaining = content;
-        for chunk in ChunkIter::new(params, Cursor::new(content), content.len()) {
+        for chunk in chunker.chunks(Cursor::new(content), content.len()) {
             let chunk = chunk?;
             let (expected, rest) = remaining
                 .split_at_checked(chunk.len())

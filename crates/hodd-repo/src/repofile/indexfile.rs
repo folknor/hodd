@@ -118,17 +118,59 @@ impl IndexPack {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Eq, PartialEq, Copy)]
+#[serde(from = "BlobRecord", into = "BlobRecord")]
 /// Index information about a `blob`
 pub(crate) struct IndexBlob {
     /// Blob Id
     pub id: BlobId,
-    #[serde(rename = "type")]
     /// Type of the blob
     pub tpe: BlobType,
-
-    #[serde(flatten)]
     /// Location of the blob within the `pack` file
     pub location: BlobLocation,
+}
+
+/// An [`IndexBlob`] as an index file states it, with the location's fields beside the id.
+///
+/// `#[serde(flatten)]` on the location would say the same, but it buffers every record and
+/// made parsing an index file about a third slower.
+#[derive(Serialize, Deserialize)]
+struct BlobRecord {
+    id: BlobId,
+    #[serde(rename = "type")]
+    tpe: BlobType,
+    offset: u32,
+    length: u32,
+    /// Left out for an uncompressed blob, as restic does. `null`, which hodd used to write,
+    /// is refused by the index decoder in restic's development tree. When reading, a
+    /// missing field, `null` and 0 all mean uncompressed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uncompressed_length: Option<u32>,
+}
+
+impl From<BlobRecord> for IndexBlob {
+    fn from(record: BlobRecord) -> Self {
+        Self {
+            id: record.id,
+            tpe: record.tpe,
+            location: BlobLocation {
+                offset: record.offset,
+                length: record.length,
+                uncompressed_length: record.uncompressed_length.and_then(NonZeroU32::new),
+            },
+        }
+    }
+}
+
+impl From<IndexBlob> for BlobRecord {
+    fn from(blob: IndexBlob) -> Self {
+        Self {
+            id: blob.id,
+            tpe: blob.tpe,
+            offset: blob.location.offset,
+            length: blob.location.length,
+            uncompressed_length: blob.location.uncompressed_length.map(NonZeroU32::get),
+        }
+    }
 }
 
 impl PartialOrd<Self> for IndexBlob {
@@ -201,6 +243,31 @@ mod tests {
         let mut json = base;
         json["uncompressed_length"] = (1_u64 << 32).into();
         assert!(serde_json::from_str::<IndexBlob>(&json.to_string()).is_err());
+        Ok(())
+    }
+
+    /// The bytes of a record decide the index file's id, and restic reads them.
+    #[test]
+    fn a_blob_record_is_one_flat_object() -> anyhow::Result<()> {
+        let id = BlobId::default().to_hex().to_string();
+        let head = format!(r#"{{"id":"{id}","type":"tree","offset":1,"length":40"#);
+        for record in [
+            format!("{head}}}"),
+            format!(r#"{head},"uncompressed_length":80}}"#),
+        ] {
+            let blob: IndexBlob = serde_json::from_str(&record)?;
+            assert_eq!(serde_json::to_string(&blob)?, record);
+        }
+        let read = |rest: &str| serde_json::from_str::<IndexBlob>(&format!("{head}{rest}}}"));
+        assert_eq!(read(r#","new":{"offset":[2]}"#)?, read("")?);
+        assert!(read(r#","offset":1"#).is_err());
+        assert!(read(r#","uncompressed_length":null,"uncompressed_length":80"#).is_err());
+        assert!(
+            serde_json::from_str::<IndexBlob>(&format!(
+                r#"{{"id":"{id}","type":"tree","offset":1}}"#
+            ))
+            .is_err()
+        );
         Ok(())
     }
 

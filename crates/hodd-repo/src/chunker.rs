@@ -6,6 +6,7 @@ mod rolling;
 
 use fixed_size::ChunkIter as FixedSizeChunkIter;
 use rabin::{ChunkIter as RabinChunkIter, RabinParams};
+use rolling::RabinTables;
 
 use crate::{
     error::{ErrorKind, RusticError, RusticResult},
@@ -18,7 +19,7 @@ use crate::{
     },
 };
 
-/// Checked sizes for the selected chunker.
+/// Checked settings for the selected chunker. `RepoConfig::parse` checks the polynomial.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChunkerParams {
     Rabin { poly: u64, sizes: RabinParams },
@@ -32,10 +33,10 @@ pub(crate) enum ChunkerParams {
 pub(crate) const MAX_BACKUP_CHUNK: usize = 64 * crate::units::MIB_USIZE;
 
 impl ChunkerParams {
-    /// These parameters, refusing chunk sizes above [`MAX_BACKUP_CHUNK`]. Only writing
-    /// new data needs the ceiling: opening and reading such a repository stay possible,
-    /// so the repository config's parse does not apply it.
-    pub(crate) fn for_backup(self) -> RusticResult<Self> {
+    /// The chunker with these parameters, refusing chunk sizes above [`MAX_BACKUP_CHUNK`].
+    /// Only writing new data needs the ceiling: opening and reading such a repository stay
+    /// possible, so the repository config's parse does not apply it.
+    pub(crate) fn for_backup(self) -> RusticResult<DataChunker> {
         let max = match &self {
             Self::Rabin { sizes, .. } => sizes.max_size(),
             Self::FixedSize(size) => size.get(),
@@ -48,17 +49,13 @@ impl ChunkerParams {
             .attach_context("max", max.to_string())
             .attach_context("limit", MAX_BACKUP_CHUNK.to_string()));
         }
-        Ok(self)
-    }
-
-    /// The length the chunker cuts a run of zero bytes at.
-    pub(crate) fn zero_chunk_len(&self) -> usize {
-        match self {
-            // The Rabin hash of a window of zeros is 0, so runs of zeros are cut at the
-            // minimum size.
-            Self::Rabin { sizes, .. } => sizes.min_size(),
-            Self::FixedSize(size) => size.get(),
-        }
+        Ok(DataChunker(match self {
+            Self::Rabin { poly, sizes } => Kind::Rabin {
+                tables: Box::new(RabinTables::new(poly)),
+                sizes,
+            },
+            Self::FixedSize(size) => Kind::FixedSize(size),
+        }))
     }
 
     /// The stored chunker settings, defaults resolved, checked as the chunker needs.
@@ -84,26 +81,57 @@ impl ChunkerParams {
     }
 }
 
-/// `ChunkIter` is an iterator that chunks data.
-pub(crate) enum ChunkIter<R: Read + Send> {
-    Rabin(Box<RabinChunkIter<R>>),
-    FixedSize(FixedSizeChunkIter<R>),
+/// Cuts file content into chunks no longer than [`MAX_BACKUP_CHUNK`]. Only
+/// [`ChunkerParams::for_backup`] makes one. A backup makes one for all its files: the Rabin
+/// tables depend on the repository alone and take longer to build than a small file to chunk.
+#[derive(Debug)]
+pub(crate) struct DataChunker(Kind);
+
+#[derive(Debug)]
+enum Kind {
+    Rabin {
+        tables: Box<RabinTables>,
+        sizes: RabinParams,
+    },
+    FixedSize(NonZeroUsize),
 }
 
-impl<R: Read + Send> ChunkIter<R> {
-    pub(crate) fn new(params: ChunkerParams, reader: R, size_hint: usize) -> Self {
-        match params {
-            ChunkerParams::Rabin { poly, sizes } => Self::Rabin(Box::new(RabinChunkIter::new(
-                poly, sizes, reader, size_hint,
-            ))),
-            ChunkerParams::FixedSize(size) => {
-                Self::FixedSize(FixedSizeChunkIter::new(size, reader, size_hint))
+impl DataChunker {
+    /// The chunks of the bytes `reader` gives. `size_hint` should be an upper bound on
+    /// their number.
+    pub(crate) fn chunks<R: Read + Send>(&self, reader: R, size_hint: usize) -> ChunkIter<'_, R> {
+        match &self.0 {
+            Kind::Rabin { tables, sizes } => {
+                ChunkIter::Rabin(RabinChunkIter::new(tables, *sizes, reader, size_hint))
             }
+            Kind::FixedSize(size) => {
+                ChunkIter::FixedSize(FixedSizeChunkIter::new(*size, reader, size_hint))
+            }
+        }
+    }
+
+    /// The length the chunker cuts a run of zero bytes at.
+    pub(crate) fn zero_chunk_len(&self) -> usize {
+        match &self.0 {
+            // The Rabin hash of a window of zeros is 0, so runs of zeros are cut at the
+            // minimum size.
+            Kind::Rabin { sizes, .. } => sizes.min_size(),
+            Kind::FixedSize(size) => size.get(),
         }
     }
 }
 
-impl<R: Read + Send> Iterator for ChunkIter<R> {
+/// The chunks of one file.
+#[expect(
+    private_interfaces,
+    reason = "only `DataChunker` builds and reads the variants"
+)]
+pub(crate) enum ChunkIter<'c, R: Read + Send> {
+    Rabin(RabinChunkIter<'c, R>),
+    FixedSize(FixedSizeChunkIter<R>),
+}
+
+impl<R: Read + Send> Iterator for ChunkIter<'_, R> {
     type Item = RusticResult<Vec<u8>>;
 
     fn next(&mut self) -> Option<Self::Item> {

@@ -1,6 +1,6 @@
 use std::io::{self, Read};
 
-use super::rolling::{Polynom, Polynom64, Rabin64};
+use super::rolling::{Polynom, Polynom64, Rabin64, RabinTables};
 use crate::error::{ErrorKind, RusticError, RusticResult};
 
 pub(super) mod constants {
@@ -100,7 +100,7 @@ pub(crate) fn check_polynomial(poly: u64, rabin: bool) -> RusticResult<()> {
 }
 
 /// `ChunkIter` is an iterator that chunks data.
-pub(crate) struct ChunkIter<R: Read + Send> {
+pub(super) struct ChunkIter<'t, R: Read + Send> {
     /// The buffer used for reading.
     buf: Vec<u8>,
 
@@ -116,8 +116,8 @@ pub(crate) struct ChunkIter<R: Read + Send> {
     /// The split mask used to determine if a chunk is a chunk boundary.
     split_mask: u64,
 
-    /// The rolling hash.
-    rabin: Rabin64,
+    /// The tables of the rolling hash, which starts anew for each chunk.
+    tables: &'t RabinTables,
 
     /// The size hint is used to optimize memory allocation; this should be an upper bound on the size.
     size_hint: usize,
@@ -132,22 +132,27 @@ pub(crate) struct ChunkIter<R: Read + Send> {
     finished: bool,
 }
 
-impl<R: Read + Send> ChunkIter<R> {
+impl<'t, R: Read + Send> ChunkIter<'t, R> {
     /// Creates a new `ChunkIter`.
     ///
     /// # Arguments
     ///
     /// * `reader` - The reader to read from.
     /// * `size_hint` - The size hint is used to optimize memory allocation; this should be an upper bound on the size.
-    /// * `poly` - The polynomial for the rolling hash.
-    pub(super) fn new(poly: Polynom64, params: RabinParams, reader: R, size_hint: usize) -> Self {
+    /// * `tables` - The rolling hash's tables for the repository polynomial.
+    pub(super) fn new(
+        tables: &'t RabinTables,
+        params: RabinParams,
+        reader: R,
+        size_hint: usize,
+    ) -> Self {
         Self {
             buf: vec![0; constants::BUF_SIZE],
             pos: constants::BUF_SIZE,
             filled: constants::BUF_SIZE,
             reader,
             split_mask: params.split_mask,
-            rabin: Rabin64::new_with_polynom(poly),
+            tables,
             size_hint, // size hint is used to optimize memory allocation; this should be an upper bound on the size
             min_size: params.min_size,
             max_size: params.max_size,
@@ -170,7 +175,7 @@ impl<R: Read + Send> ChunkIter<R> {
     }
 }
 
-impl<R: Read + Send> Iterator for ChunkIter<R> {
+impl<R: Read + Send> Iterator for ChunkIter<'_, R> {
     type Item = RusticResult<Vec<u8>>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -209,17 +214,18 @@ impl<R: Read + Send> Iterator for ChunkIter<R> {
             return if vec.is_empty() { None } else { Some(Ok(vec)) };
         }
 
-        _ = self.rabin.reset_and_prefill_window(
+        let mut rabin = Rabin64::new(self.tables);
+        _ = rabin.reset_and_prefill_window(
             &mut vec[vec.len() - constants::WINDOW_SIZE..].iter().copied(),
         );
-        self.rabin.slide(vec[vec.len() - 1]);
+        rabin.slide(vec[vec.len() - 1]);
 
         loop {
             if vec.len() >= self.max_size {
                 break;
             }
 
-            if (self.rabin.hash & self.split_mask) == 0 {
+            if (rabin.hash & self.split_mask) == 0 {
                 break;
             }
 
@@ -243,7 +249,7 @@ impl<R: Read + Send> Iterator for ChunkIter<R> {
             let byte = self.buf[self.pos];
             vec.push(byte);
             self.pos += 1;
-            self.rabin.slide(byte);
+            rabin.slide(byte);
         }
         self.size_hint = self.size_hint.saturating_sub(vec.len()); // size_hint can be too small!
         Some(Ok(vec))
@@ -390,6 +396,7 @@ mod tests {
     };
     use std::fmt::Write as _;
     use std::io::{Cursor, repeat};
+    use std::sync::LazyLock;
 
     /// The Splitmask is used to determine if a chunk is a chunk boundary.
     const SIZE: usize = MIB_USIZE;
@@ -398,10 +405,50 @@ mod tests {
     /// The maximum size of a chunk.
     const MAX_SIZE: usize = 8 * MIB_USIZE;
 
-    fn chunker<R: Read + Send>(reader: R, size_hint: usize) -> ChunkIter<R> {
-        let poly = TEST_POLY;
+    static TABLES: LazyLock<RabinTables> = LazyLock::new(|| RabinTables::new(TEST_POLY));
+
+    fn chunker<R: Read + Send>(reader: R, size_hint: usize) -> ChunkIter<'static, R> {
         let params = RabinParams::new(SIZE, MIN_SIZE, MAX_SIZE).unwrap();
-        ChunkIter::new(poly, params, reader, size_hint)
+        ChunkIter::new(&TABLES, params, reader, size_hint)
+    }
+
+    /// One set of tables serves every file, also several at once, without one file's
+    /// window or buffer reaching another.
+    #[test]
+    fn iterators_sharing_tables_are_independent() {
+        const MAX: usize = 4 * KIB_USIZE;
+        let params = RabinParams::new(KIB_USIZE, constants::WINDOW_SIZE, MAX).unwrap();
+        // Whole read buffers, a short last chunk, less than a minimum chunk, nothing.
+        let files = [64 * KIB_USIZE, 20_001, 10, 0].map(|len| {
+            let mut data = vec![0; len];
+            fill_seeded(len as u64, &mut data);
+            data
+        });
+        let alone = files.each_ref().map(|data| {
+            let tables = RabinTables::new(TEST_POLY);
+            ChunkIter::new(&tables, params, Cursor::new(data), data.len())
+                .collect::<RusticResult<Vec<_>>>()
+                .unwrap()
+        });
+        let mut iters = files
+            .each_ref()
+            .map(|data| ChunkIter::new(&TABLES, params, Cursor::new(data), data.len()));
+        let mut together = files.each_ref().map(|_| Vec::new());
+        loop {
+            let mut done = true;
+            for (iter, chunks) in iters.iter_mut().zip(&mut together) {
+                if let Some(chunk) = iter.next() {
+                    chunks.push(chunk.unwrap());
+                    done = false;
+                }
+            }
+            if done {
+                break;
+            }
+        }
+        assert!(alone[0].iter().any(|chunk| chunk.len() < MAX));
+        assert_eq!(together, alone);
+        assert_eq!(together.map(|chunks| chunks.concat()), files);
     }
 
     #[test]
@@ -414,7 +461,8 @@ mod tests {
         let mut data = vec![0u8; RANDOM_DATA_SIZE];
         fill_seeded(SEED, &mut data);
         let params = RabinParams::new(SIZE, MIN_SIZE, MAX_SIZE)?;
-        let chunker = ChunkIter::new(0x003B_F6B7_6256_1873, params, Cursor::new(data), 0);
+        let tables = RabinTables::new(0x003B_F6B7_6256_1873);
+        let chunker = ChunkIter::new(&tables, params, Cursor::new(data), 0);
         let mut actual = String::new();
         for chunk in chunker {
             let chunk = chunk?;
@@ -433,7 +481,7 @@ mod tests {
         fill_seeded(23, &mut data);
 
         let params = RabinParams::new(SMALL_SIZE, SMALL_MIN_SIZE, SMALL_MAX_SIZE).unwrap();
-        let chunks = ChunkIter::new(TEST_POLY, params, Cursor::new(&data), 0)
+        let chunks = ChunkIter::new(&TABLES, params, Cursor::new(&data), 0)
             .collect::<RusticResult<Vec<_>>>()
             .unwrap();
 
@@ -474,7 +522,7 @@ mod tests {
 
         let mut data = vec![0u8; MIN + 2];
         fill_seeded(23, &mut data);
-        let mut rabin = Rabin64::new_with_polynom(TEST_POLY);
+        let mut rabin = Rabin64::new(&TABLES);
         let mut window = data[MIN - constants::WINDOW_SIZE..MIN].iter().copied();
         _ = rabin.reset_and_prefill_window(&mut window);
         rabin.slide(data[MIN - 1]);
@@ -486,7 +534,7 @@ mod tests {
 
         let mut params = RabinParams::new(MIN, MIN, MIN + 2).unwrap();
         params.split_mask = split_mask;
-        let expected = ChunkIter::new(TEST_POLY, params, Cursor::new(data.clone()), 0)
+        let expected = ChunkIter::new(&TABLES, params, Cursor::new(data.clone()), 0)
             .next()
             .unwrap()
             .unwrap();
@@ -496,7 +544,7 @@ mod tests {
             min_size: MIN,
             buffer_requests: Vec::new(),
         };
-        let mut chunker = ChunkIter::new(TEST_POLY, params, reader, 0);
+        let mut chunker = ChunkIter::new(&TABLES, params, reader, 0);
 
         let chunk = chunker.next().unwrap().unwrap();
         assert_eq!(chunk.len(), MIN + 2);

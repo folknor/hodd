@@ -10,7 +10,11 @@ use crate::{
     },
 };
 
-/// A sorted entry in the index. Pack indices use the same width as vector indices.
+/// A sorted entry in the index, held for trees only.
+///
+/// On x86-64 an entry takes 56 bytes, and 48 with a `u32` pack index. The index had that
+/// once, with an `expect` that index files could trip. The 8 bytes saved per tree are not
+/// worth a load error for too many packs, or a wider fallback.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct SortedEntry {
     /// The ID of the entry.

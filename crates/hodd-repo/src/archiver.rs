@@ -973,12 +973,6 @@ mod tests {
         let dir = hodd_test_fixture::TestDir::new()?;
         let path = dir.path().join("repo");
         let backend = Arc::new(LocalBackend::new(path.to_str().unwrap()));
-        // The Rabin chunker builds its tables for every file, which takes too long here.
-        let config = ConfigOptions {
-            set_chunker: Some(Chunker::FixedSize),
-            set_chunk_size: Some(ByteSize::kib(16)),
-            ..ConfigOptions::default()
-        };
         let source = CountingSource {
             files: FILES,
             distinct: FILES,
@@ -988,7 +982,7 @@ mod tests {
         };
         let diagnostics = crate::diagnostics::Recorded::default();
         let snapshot = Repository::new(&RepositoryOptions::default(), backend)
-            .init("test", &KeyOptions::cheap_kdf(), &config)?
+            .init("test", &KeyOptions::cheap_kdf(), &ConfigOptions::default())?
             .to_indexed_ids()?
             .archive(
                 &BackupOptions::default(),
