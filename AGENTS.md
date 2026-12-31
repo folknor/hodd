@@ -39,6 +39,11 @@ Use `brokkr` (not `cargo`) for check/test. Output is never capped or scoped: eve
 - On Linux x86_64 a test needs a block device node directly in `/dev`. It reads only the node's metadata. In a
   container without one, `HODD_TEST_NO_BLOCK_DEVICE=1` leaves the test out.
 - The script checks need PowerShell 7.2, PSScriptAnalyzer and actionlint in `lint-bin/` (gitignored), pinned in `scripts/lint-versions.env`. Fetch them with `scripts/fetch-lint-tools.sh`.
+- `scripts/lint.sh` runs PowerShell under `bwrap`, so that a dead network mount of the host cannot stall it. Where
+  `bwrap` is missing or refused, it needs `python3`, refuses PowerShell the call that waits, and says so in a `note:` line.
+- Codex's sandbox refuses user namespaces and has no block device, so the gate there is
+  `HODD_TEST_NO_FILE_CAPABILITIES=1 HODD_TEST_NO_BLOCK_DEVICE=1 brokkr check`. Set neither outside such a sandbox:
+  they fail where the test could have run.
 
 ## Invariants
 

@@ -27,14 +27,47 @@ without_host_mounts() {
         "$@"
 }
 
-run_pwsh() {
-    # A host without bwrap, or one that refuses it, runs PowerShell directly.
-    if without_host_mounts "$pwsh_dir/pwsh" -Version >/dev/null 2>&1; then
-        set -- without_host_mounts "$pwsh_dir/pwsh" -NoProfile -NonInteractive -File "$@"
-    else
-        set -- "$pwsh_dir/pwsh" -NoProfile -NonInteractive -File "$@"
+# without_statfs SECONDS COMMAND [ARGUMENT...]: for a host without bwrap, or a sandbox that
+# refuses it, as codex's does. The host's mounts stay visible, and only the call that waits on
+# a dead one is refused. Another PowerShell release may wait in another call, so the time is
+# limited too, well below that of brokkr's check.
+without_statfs() {
+    limit=$1
+    shift
+    timeout -k 5 "$limit" python3 "$root/scripts/refuse-statfs.py" "$@"
+}
+
+# timed_out STATUS: whether `timeout` ended the command, by TERM or by KILL.
+timed_out() {
+    [ "$1" -eq 124 ] || [ "$1" -eq 137 ]
+}
+
+# Chooses how run_pwsh keeps PowerShell off the host's mounts, and proves that it starts.
+# brokkr shows the `note:` line of a check that passed.
+prepare_pwsh() {
+    export POWERSHELL_TELEMETRY_OPTOUT=1 POWERSHELL_UPDATECHECK=Off NO_COLOR=1
+    if bwrap_error=$(without_host_mounts "$pwsh_dir/pwsh" -Version 2>&1); then
+        pwsh_wrapper=without_host_mounts
+        return 0
     fi
-    POWERSHELL_TELEMETRY_OPTOUT=1 POWERSHELL_UPDATECHECK=Off NO_COLOR=1 "$@"
+    pwsh_wrapper='without_statfs 100'
+    printf 'note: PowerShell runs without bwrap, with statfs refused: %s\n' "$bwrap_error" >&2
+    start_status=0
+    start_output=$(without_statfs 20 "$pwsh_dir/pwsh" -NoProfile -NonInteractive -Command 'exit 0' \
+        2>&1 </dev/null) || start_status=$?
+    if timed_out "$start_status"; then
+        printf 'PowerShell did not start in 20 seconds. Without bwrap it sees the mounts of the host,\n' >&2
+        printf 'and it probably waits for one whose server is down, in a call refuse-statfs.py allows.\n' >&2
+        exit 1
+    elif [ "$start_status" -ne 0 ]; then
+        printf '%s\nPowerShell does not start: exit %s\n' "$start_output" "$start_status" >&2
+        exit 1
+    fi
+}
+
+run_pwsh() {
+    # Unquoted: the wrapper of a refused bwrap has an argument.
+    $pwsh_wrapper "$pwsh_dir/pwsh" -NoProfile -NonInteractive -File "$@"
 }
 
 # run_script SCRIPT LAST_LINE [ARGUMENT...]: a fresh process each, since the tests replace
@@ -43,13 +76,18 @@ run_script() {
     script=$1
     script_expected=$2
     shift 2
-    if script_output=$(run_pwsh "$script" "$@" 2>&1); then
+    script_status=0
+    script_output=$(run_pwsh "$script" "$@" 2>&1) || script_status=$?
+    if [ "$script_status" -eq 0 ]; then
         script_last=$(printf '%s\n' "$script_output" | tail -n 1)
         if [ "$script_last" = "$script_expected" ]; then
             return 0
         fi
     fi
-    printf '%s\nFAIL %s\n' "$script_output" "$script" >&2
+    printf '%s\nFAIL %s: exit %s\n' "$script_output" "$script" "$script_status" >&2
+    if [ "$pwsh_wrapper" != without_host_mounts ] && timed_out "$script_status"; then
+        printf 'It ran out of time without bwrap: perhaps it waits for a mount whose server is down.\n' >&2
+    fi
     return 1
 }
 
@@ -57,12 +95,14 @@ case "${1-}" in
     powershell)
         require_tool "$pwsh_dir/pwsh"
         require_tool "$analyzer_dir/PSScriptAnalyzer.psd1"
+        prepare_pwsh
         run_script scripts/lint-powershell.ps1 'PASS every PowerShell file' -AnalyzerDirectory "$analyzer_dir"
         printf 'powershell lint ok\n'
         ;;
     powershell-tests)
         require_tool "$pwsh_dir/pwsh"
         require_tool "$analyzer_dir/PSScriptAnalyzer.psd1"
+        prepare_pwsh
         run_script scripts/test-lint-powershell.ps1 'PASS PowerShell lint' -AnalyzerDirectory "$analyzer_dir"
         run_script scripts/test-windows-scripts.ps1 'PASS shared code of the Windows scripts'
         run_script scripts/test-image.ps1 'Image backend tests passed'

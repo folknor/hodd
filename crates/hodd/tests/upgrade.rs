@@ -197,7 +197,9 @@ fn stored_data_is_reused_and_stays_restorable() -> Result<()> {
     assert_eq!(summary["data_blobs"], 0, "{summary}");
 
     restic.run(&["check", "--read-data"])?;
-    let again = restore(id, "new")?.join(data.strip_prefix("/")?);
+    // Only the fixture's directory: the owners of those above can be unmapped in a user
+    // namespace, and restic then fails to reproduce them.
+    let again = restore(&format!("{id}:{}", data.display()), "new")?;
     for name in [
         "a.txt",
         "hard",

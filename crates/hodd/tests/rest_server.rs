@@ -695,7 +695,7 @@ globs = ["**/excluded.txt"]
 
         // An operator's full restore brings the directories above the roots too.
         let target = d.join("restore");
-        restic.run(&["restore", id, "--sparse", "--target", utf8_path(&target)?])?;
+        restore_all(&restic, id, &data, &target)?;
         let restored_parent = target.join(d.strip_prefix("/")?);
         let restored_data = restored_parent.join("data");
         assert_restored_entry(&data, &restored_data)?;
@@ -751,6 +751,64 @@ globs = ["**/excluded.txt"]
         let tree = json_output(&restic, &["cat", "tree", &tree_ref])?;
         assert_eq!(names(&tree)?, expected);
         Ok(())
+    }
+
+    /// Restores the whole snapshot `id`, sparsely, with the directories above `path`. In a user
+    /// namespace, such as a sandbox makes, one of those can have an owner without an id there.
+    /// Restic cannot give a directory away to that owner, reports it and restores the rest. So
+    /// it must then complain of just those directories, and otherwise of nothing.
+    fn restore_all(restic: &Restic, id: &str, path: &Path, target: &Path) -> Result<()> {
+        let mut expected = std::collections::BTreeSet::new();
+        for above in directories_above(path) {
+            if owner_is_unmapped(above)? {
+                let restored = target.join(above.strip_prefix("/")?);
+                expected.insert(format!(
+                    "{}: lchown {}: invalid argument",
+                    above.display(),
+                    restored.display()
+                ));
+            }
+        }
+        let args = ["restore", id, "--sparse", "--target", utf8_path(target)?];
+        let failure = match restic.run(&args) {
+            Ok(_) => String::new(),
+            Err(e) if expected.is_empty() => return Err(e.into()),
+            Err(e) => e.to_string(),
+        };
+        let found = failure
+            .lines()
+            .filter_map(|line| line.split_once("ignoring error for "))
+            .map(|(_, error)| error.to_owned())
+            .collect();
+        assert_eq!(expected, found, "{failure}");
+        Ok(())
+    }
+
+    /// Whether the owner or the group of `path` has no id in this process's user namespace. The
+    /// kernel then shows the overflow id, which is an ordinary one where the namespace maps it.
+    fn owner_is_unmapped(path: &Path) -> Result<bool> {
+        let meta = fs::metadata(path)?;
+        for (id, kind) in [(meta.uid(), "uid"), (meta.gid(), "gid")] {
+            let overflow = fs::read_to_string(format!("/proc/sys/kernel/overflow{kind}"))?;
+            if id != overflow.trim().parse::<u32>()? {
+                continue;
+            }
+            let mut mapped = false;
+            for line in fs::read_to_string(format!("/proc/self/{kind}_map"))?.lines() {
+                let fields = line
+                    .split_whitespace()
+                    .map(str::parse)
+                    .collect::<Result<Vec<u64>, _>>()?;
+                let [first, _, count] = fields[..] else {
+                    anyhow::bail!("{kind}_map: {line}");
+                };
+                mapped |= (first..first + count).contains(&u64::from(id));
+            }
+            if !mapped {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The directories above `path` that a snapshot has nodes for.
@@ -1068,8 +1126,11 @@ vss = "off"
         }
         assert!(data_blobs > 0, "expected uncompressed data blobs");
         let target = d.join("restore");
-        stock.run(&["restore", id, "--target", utf8_path(&target)?])?;
-        assert!(fs::read(target.join(source.strip_prefix("/")?))? == input);
+        // Only the fixture's directory: the owners of those above can be unmapped in a user
+        // namespace, and restic then fails to reproduce them.
+        let subtree = format!("{id}:{}", d.display());
+        stock.run(&["restore", &subtree, "--target", utf8_path(&target)?])?;
+        assert!(fs::read(target.join("data.bin"))? == input);
         Ok(())
     }
 
@@ -1229,9 +1290,11 @@ vss = "off"
         }
 
         let target = d.join("restore");
+        // Only the fixture's directory: the owners of those above can be unmapped in a user
+        // namespace, and restic then fails to reproduce them.
         let restored = restic.run(&[
             "restore",
-            &id,
+            &format!("{id}:{}", data.display()),
             "--exclude-xattr",
             "security.*",
             "--target",
@@ -1239,16 +1302,15 @@ vss = "off"
         ])?;
         let stderr = String::from_utf8_lossy(&restored.stderr).into_owned();
         assert_eq!(stderr.matches(EXTENDED_ATTRIBUTES).count(), 1, "{stderr}");
-        let restored = target.join(data.strip_prefix("/")?);
         for name in ["acl", "dir"] {
             assert_eq!(
-                xattr::all(&restored.join(name))?,
+                xattr::all(&target.join(name))?,
                 xattr::all(&data.join(name))?,
                 "{name}"
             );
         }
         assert_eq!(
-            xattr::all(&restored.join("raw"))?,
+            xattr::all(&target.join("raw"))?,
             [(GENUINE.as_bytes().to_vec(), b"genuine".to_vec())].into()
         );
         Ok(())
