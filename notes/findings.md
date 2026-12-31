@@ -53,39 +53,6 @@ Several entries share files, so compare footprints before running two side by si
 
 # Part 1: does not depend on new work
 
-## LAT-091 - A mount folder's name can be taken from another directory if a parent becomes a junction
-
-**Sources:** swarm work on VSS mounts (the implementer's partner). **Evidence:** read in source, not run.
-**When:** now. The rewrite of mount crossing (BUG-057) left this path as it was.
-
-`normalized_mount_folder` opens the enumerated mount folder by its whole path, and only the last component is
-opened without following a reparse point. If a directory above it is replaced by a junction to elsewhere on the
-same volume between enumeration and open, the open can succeed on another directory, and the planner takes that
-directory's name for the mount folder. It needs a namespace change inside the planning window and a matching
-entry at the junction's target. The walk crosses mounts by the target it meets in the shadow, so no wrong volume is crossed,
-but the real mount can be filtered out of the scope and not shadowed. The handling of folders that cannot be
-opened goes top-down and stops at reparse points; the path that succeeds does not.
-
-**Fix:** none proposed.
-**Footprint:** `crates/hodd-vss/src/win/volume.rs`.
-**Existing entries:** BUG-057.
-
-## LAT-101 - A mount stored under an alias of its volume's name is not crossed
-
-**Sources:** swarm work on VSS mounts (implementer). **Evidence:** read in source and in Microsoft's
-documentation, not seen on a machine.
-**When:** now.
-
-Windows can give one volume several volume GUID paths. `GetVolumeNameForVolumeMountPointW` returns the first in
-the mount manager's cache, while a mount's reparse point keeps the name it was created with. Planning captures
-the volume under the first and the walk looks it up by the second, so nothing matches and the run warns that
-the target's contents were not read. It takes a volume with more than one GUID path and a mount made under a
-name that is not the first. Planned-folder matching, which mount crossing used before, did not cross it either.
-
-**Fix:** none decided. Possible: record during planning which stored names led to which volume.
-**Footprint:** `crates/hodd-vss/src/win/volume.rs`, `crates/hodd-vss/src/path.rs`.
-**Existing entries:** BUG-057.
-
 ## LAT-104 - Local files in a partly present cloud directory are not backed up or named
 
 **Sources:** swarm work on cloud files (the implementer's residual). **Evidence:** read in source, not run.
@@ -104,22 +71,6 @@ root is read, and `enumerated_recall` queries the partly present parent for the 
 **Fix:** none decided. First find out whether Windows can list only the local entries.
 **Footprint:** `source/reparse.rs`, `source/sys/windows.rs`, `source/source.rs`.
 
-## LAT-114 - A root's recall-on-open veto is lost without a word when its parent cannot be queried
-
-**Sources:** swarm work on cloud roots (implementer and its spar partner). **Evidence:** read in source, not run.
-**When:** now. It takes a root or crossed mount target that has only `FILE_ATTRIBUTE_RECALL_ON_OPEN`, under a parent
-that denies listing or whose query fails. No provider is known to set that attribute alone.
-
-`enumerated_recall` asks `FindFirstFileW` for the root's entry in its parent and answers false when that fails. Only
-enumeration reports the attribute, so the root is then listed or read as local, with no warning. The same hint is not
-looked up for the ancestors of a shadow root (`classify_ancestor`). Since roots below cloud directories are accepted
-under VSS, this parent query is also reached for a cloud-tagged root under an untagged parent that has a recall
-attribute, which was refused at discovery before.
-
-**Fix:** none decided. Making the failure an error would fail roots that are read today, because `FindFirstFileW` has
-no backup intent. A warning would not have that cost.
-**Footprint:** `source/sys/windows.rs`, `source/reparse.rs`.
-
 ## LAT-115 - The test config guard's path resolution has not run on Windows
 
 **Sources:** swarm work on the test login and config paths (implementer). **Evidence:** the resolution is tested with
@@ -134,52 +85,6 @@ be refused.
 **Fix:** run the junction test, and add the cases a hosted runner can set up.
 **Footprint:** `src/state.rs`.
 
-## LAT-122 - hodd records a link count for directories and named pipes, restic does not
-
-**Sources:** swarm work on interop coverage (implementer). **Evidence:** found by comparing every node field with stock
-restic 0.20.0 on Linux; `hodd_records_the_nodes_stock_restic_records` in `crates/hodd/tests/rest_server.rs` asserts the
-difference. Sockets were not compared.
-**When:** now.
-
-`node()` in `source/source.rs` stores `links` for every type, restic for files, symlinks and devices only. A
-directory's tree id therefore differs from the one restic would store, so the first stock backup into a hodd repository
-stores such trees again. Restores were not affected in the tests.
-
-Filing note: the work that found it recorded it as a known difference and did not change it. Leaving the count out
-changes the tree ids of the next backup once, with no effect on reuse of file content.
-
-**Fix:** none decided.
-**Footprint:** `source/source.rs`, `crates/hodd/tests/rest_server.rs`.
-
-## LAT-135 - What a given-up repository step does afterwards is not in status
-
-**Sources:** upgrade review of 0b9ecf0 to 3016f7e. **Evidence:** read in commits, not run.
-**When:** now. It takes a repository that does not answer before the worker starts.
-
-The supervisor stops waiting for the probe, open or listing and the thread goes on until the process ends. Warnings it
-raises then are in the run log but not in `status.json`. The time budget is only checked for REST, so a listing of a
-local or share repository goes on regardless; it only reads. The run lock is released shortly before the process ends,
-so a next run could for a moment share the cache with it.
-
-**Fix:** none proposed.
-**Footprint:** `src/supervisor.rs`, `src/repo.rs`.
-**Existing entries:** BUG-011.
-
-## LAT-137 - A stopped backup that cannot save its index says so only at debug level
-
-**Sources:** swarm work on unindexed packs (the implementer's spar partner). **Evidence:** read in source, not run.
-**When:** now. It takes a backup stopped by an error, a deadline or an interrupt whose final index save then fails.
-
-`PreparedArchive::run` saves the index of the packs already written when the walk or a later step fails. A failure of
-that save goes to `log::debug!` alone, and the run reports the first error. The next backup then uploads those packs'
-blobs again, and nothing at the default level says why.
-
-Filing note: `brokkr.toml` bans `warn!` in the archiver, so a report has to go through `BackupDiagnostics`.
-
-**Fix:** none proposed.
-**Footprint:** `repo/archiver.rs`, `repo/diagnostics.rs`, `src/worker.rs`.
-**Existing entries:** HYG-210.
-
 ## LAT-143 - Unresolved runs are never closed where every later commit ends in a console close
 
 **Sources:** swarm work on journal upkeep (implementer). **Evidence:** read in source, not run.
@@ -193,6 +98,34 @@ in the status then never empties. Nothing is lost.
 **Fix:** a run could close them at its start if the journal already holds a newer committed run of its own.
 **Footprint:** `src/supervisor.rs`.
 **Existing entries:** DES-050.
+
+## LAT-144 - A writer that fails at BackupComplete produces no finding
+
+**Sources:** swarm work on VSS diagnostics (scout and implementer). **Evidence:** read in source, not run.
+**When:** now. It takes a writer that fails while it handles `BackupComplete`.
+
+After a confirmed `BackupComplete`, `Session::complete` gathers the writer statuses but never judges them.
+`writer::decide` documents and tests the Complete phase, where everything is a warning, yet its production calls are
+for inventory, prepare and snapshot only. A writer in `failed-at-backup-complete` is then a row in `writers` in
+`status.json`, with no finding and no warning. `image capture` reports nothing of it.
+
+**Fix:** none decided. Judging the phase adds a warning to every run on a host with such a writer, which is why the
+diagnostics work left it out.
+**Footprint:** `crates/hodd-vss/src/win/session.rs`, `crates/hodd-vss/src/writer.rs`, `src/supervisor.rs`,
+`src/image.rs`.
+**Existing entries:** DEF-041.
+
+## LAT-145 - The writer lists in status.json have no size limit
+
+**Sources:** swarm work on VSS diagnostics (scout). **Evidence:** read in source, not run.
+**When:** now. It takes a host with very many writers or very long writer names or error texts.
+
+The supervisor assigns `writers` and `writer_findings` to the status whole, while errors and warnings are capped in
+number and in length (`limits` in `src/status.rs`). Writer names and error texts come from VSS, so the host decides how
+large the report gets.
+
+**Fix:** none decided.
+**Footprint:** `src/supervisor.rs`, `src/status.rs`.
 
 # Part 2: waits on, or resolved by, new work
 

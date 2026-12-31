@@ -21,16 +21,6 @@ orchestrator's recommendation from the session's context, not a ruling.
    inline instead.
 ```
 
-## BUG-011 - An interrupt still waits for the roots and local files before the worker
-
-The probe, the open and the snapshot listing no longer hold up a first Ctrl-C, a console close
-or the soft deadline: the supervisor stops waiting for them. Before and between them it still
-works on its own thread: validating the roots (which touches each root, so a root on a share
-that does not answer blocks there), reading the password files, and writing the journal's
-binding. An interrupt in that time is noticed only once the call returns, and a console close
-can then lose the status. The giving up itself is tested on Linux only. No Windows run has
-interrupted a repository request. (hodd-run)
-
 ## BUG-058 - Local repository writes are not made durable on Windows
 
 Files `hodd-repo` publishes on Windows now go through a write-through rename
@@ -53,5 +43,7 @@ The walker looks up a captured volume by mount target so a rename between planni
 snapshot no longer loses it. The junction and volume mount test passes in Windows CI. What remains
 needs a host with a mount fixture: a mount below a folder renamed after planning, two
 sibling mounts of one volume, and a mount back to the volume of the root, whose warning must name
-the root. (vss-tooling)
+the root. Nor has a mount stored under a second GUID name of its volume been seen on a machine:
+planning asks Windows for the volume of each stored name and the map lists that name, tested on
+Linux only. (vss-tooling)
 

@@ -604,8 +604,9 @@ changed:
 - A server that is shut down during the first seconds of a backup now usually reports that run,
   with exit code 130 and event 1002, where the previous status used to stay. A second Ctrl-C
   also exits 130 on Windows.
-- If the repository does not answer before the backup starts, the run now gives up when its
-  time is over, with exit code 20. It could hang until the task's time limit.
+- If the repository, a backup path or a password file does not answer before the backup
+  starts, the run now gives up when its time is over, with exit code 20. It could hang until
+  the task's time limit. The same goes for the check of a hook's manifest.
 - `hodd snapshots` prints `errors=?` for snapshots that restic rewrote or made.
 - `hodd maintenance` reports its retention decisions on stderr. Restic's table is gone.
 

@@ -141,9 +141,7 @@ before loading the index and removes those no index named, reaching the cache th
 Cost. Nothing at a call site says `list_with_size` mutates disk. The two eviction mechanisms
 have different rules (size-mismatch eviction for metadata, index-reference eviction for packs).
 `OpenStatus` carries the cache only for eviction B. The transport traits carry a type
-(`BackendFile`) that exists only for the cache. (The cache's documented "nothing is deleted"
-guarantee, which these two eviction paths contradict, is filed as a defect in
-`bugs-defect.md`.)
+(`BackendFile`) that exists only for the cache.
 
 Right shape. The cache is a field of the concrete vault from DES-001 and owns admission,
 classification and eviction. Callers reading tree blobs call `vault.read_tree_blob(...)`, so
@@ -495,9 +493,7 @@ scriptable source (entries from a fixture model or a generator, with per-file re
 failures), a scriptable backend wrapper (pass-through to `LocalBackend` or to a counting null
 sink, with per-file-type delay, fail and panic rules), and one gate primitive built on the
 observer seam (`src/observe.rs`). Verify cases and bench scenarios become configurations of the same parts, and
-both enter through `archive_with_parent_outcome`, the call the worker makes. (The scenario
-names written three times and the fixture recipe dispatched by name are recorded with the
-PowerShell and tooling entry in `hygiene.md`.) (repo-verify)
+both enter through `archive_with_parent_outcome`, the call the worker makes. (repo-verify)
 
 ## DES-023 - The verifier depends on the CLI benchmark's Python generator and forges hodd's status.json
 
@@ -1032,7 +1028,7 @@ the omitted count) stay as they are. Reach: `journal.rs` and the supervisor's hi
 `check_binding`; contained.
 
 Related dependency direction (binary-control): `config.rs` imports `protocol::tags` and
-`hooks::HookCommand`, and delegates layout validation to `state::check_layout`. The reserved
+`hooks::HookCommand`, and delegates layout validation to `state::Layout::check`. The reserved
 name predicate is `state::is_reserved_name`. The tags should come from lineage. The `HookCommand`
 dependency suggests the validated `Hook` type belongs with hooks. (binary-control, binary-reporting)
 
@@ -1195,7 +1191,7 @@ Reach: small. (binary-reporting)
   respects the console-close deadline, though the only writer is the supervisor, which already
   holds the run lock. The status lock exists only for status files shared between state
   directories (separate configs pointing at one status directory), a legitimate case documented
-  nowhere outside the module comment, with the reserved-prefix check in `state::check_layout` its only
+  nowhere outside the module comment, with the reserved-prefix check in `state::Layout::check` its only
   other trace. If one status file per state directory were enforced (status lives under the state
   directory, or two configs may not share a status directory), the lock, the temp sweep's
   lock-based safety argument and the corresponding layout restriction could all go.
@@ -1263,10 +1259,11 @@ deserializes `path: String, size: u64` (unknown fields silently ignored), requir
 path under a configured root and replaces it with its archive key (`hodd_source::artifact_key`:
 root by exact prefix or file id, on-disk spelling below it), and ships
 `Artifact { path: String, size }` to the worker. After commit, `worker::check_artifacts` looks
-each path up with `Tree::node_from_path` and compares size; a miss grades the run Partial. The
-binary-control hunter: the verification contract is split three ways (path within roots in
-hooks, type and size in the worker, a count check in the supervisor), and the supervisor's count
-check exists only because the protocol allows a result without per-artifact answers; if each
+each path up with `Repository::node_from_snapshot_and_path` and compares size; a miss grades the
+run Partial. The binary-control hunter: the verification contract is split three ways (path
+within roots in hooks, type and size in the worker, a count check in the supervisor), and the
+supervisor's count check exists only because the protocol allows a result without per-artifact
+answers; if each
 check were echoed back keyed to its request, that case could not occur. `Vec<Artifact>` in the
 worker `Job` is a hook-manifest type defined in `protocol.rs` and produced by `hooks.rs`, which is
 acceptable.
@@ -1294,7 +1291,7 @@ hook phase, `status.rs`; the `sql-backup.ps1` manifest shape. (windows-scripts, 
 ## DES-061 - The SQL hook's central promises are not what CI proves
 
 `sql-backup.ps1` states it runs as SYSTEM, needs database creation rights without requiring sysadmin, and relies on the SQL
-service account writing `-Stage`. The SQL CI job (`windows-e2e.ps1 -Sql` dot-sourcing
+service account writing `-Stage`. The SQL CI job (`windows-e2e.ps1 -Sql` calling
 `windows-sql.ps1`) runs `hodd backup` from the runner's elevated interactive account, not SYSTEM,
 with a 2 minute timeout, one database, and Express, so the `COMPRESSION` branch never runs. It
 also skips the scheduled-task case entirely, because that sits in the non-SQL `else` branch. The
