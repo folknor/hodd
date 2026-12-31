@@ -156,3 +156,5 @@ try {
     Remove-Item -LiteralPath $root -Recurse -Force
 }
 Write-Host 'PASS shared code of the Windows scripts'
+# A caller such as Actions checks $LASTEXITCODE, still set by an expected failure.
+exit 0

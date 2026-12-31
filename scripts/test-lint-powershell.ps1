@@ -71,3 +71,5 @@ try {
     Remove-Item -LiteralPath $root -Recurse -Force
 }
 Write-Host 'PASS PowerShell lint'
+# A caller such as Actions checks $LASTEXITCODE, still set by an expected failure.
+exit 0
