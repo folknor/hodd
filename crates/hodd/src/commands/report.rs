@@ -74,6 +74,9 @@ fn write_status<W: Write>(out: &mut W, st: &Status, as_json: bool) -> Result<()>
     for w in &st.warnings {
         writeln!(out, "warning    {w}")?;
     }
+    for f in &st.writer_findings {
+        writeln!(out, "finding    {f}")?;
+    }
     for h in st.hooks.iter().filter(|h| !h.ok) {
         writeln!(
             out,
@@ -353,6 +356,7 @@ mod tests {
         );
         status.errors.push("scan failed".into());
         status.warnings.push("delayed".into());
+        status.writer_findings.push("writer failed".into());
         status.hooks = vec![
             HookStatus {
                 name: "before".into(),
@@ -384,6 +388,7 @@ mod tests {
                 "last ok    never\n",
                 "error      scan failed\n",
                 "warning    delayed\n",
+                "finding    writer failed\n",
                 "hook log   post (none: no output file was created)\n",
                 "unresolved previous-run\n",
                 "unresolved 2 more run(s)\n",

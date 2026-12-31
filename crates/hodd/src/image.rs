@@ -196,6 +196,9 @@ pub(crate) fn export(
     };
     let clean = match vss::release(set, finish, Deadline::at(by, crate::deadline::Cutoff::Own)) {
         Release::Finished(f) => {
+            for finding in f.findings() {
+                log::warn!("{label}: {finding}");
+            }
             for message in f.messages() {
                 log::warn!("{label}: {message}");
             }

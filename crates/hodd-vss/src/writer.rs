@@ -2,10 +2,10 @@
 
 use std::fmt;
 
-use crate::types::{Guid, Phase, WriterIdentity, WriterStatus};
+use crate::types::{Guid, Phase, WriterIdentity, WriterState, WriterStatus};
 
 #[cfg(any(windows, test))]
-use crate::types::{StatusReport, WriterState};
+use crate::types::StatusReport;
 
 /// Which writers matter. No default: the caller decides per host before the run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,7 +80,7 @@ impl fmt::Display for WriterFinding {
             }
             Self::Failed(status) => write!(
                 f,
-                "writer `{}` {} at {} (failure {})",
+                "writer `{}` {} in the {} status (failure {})",
                 status.identity.name, status.state, status.phase, status.failure
             ),
             Self::StatusUnavailable { phase, error, .. } => {
@@ -116,11 +116,14 @@ pub(crate) fn warned_instances(warnings: &[WriterFinding]) -> Vec<Guid> {
     instances
 }
 
-#[cfg(any(windows, test))]
-fn healthy(phase: Phase, s: &WriterStatus) -> bool {
+/// Whether a status is a good one in the phase it was gathered for. At `Phase::Complete` a
+/// writer may still show as waiting: VSS documents no state that it must have reached, and
+/// waiting without a failure code is no failure.
+fn healthy(s: &WriterStatus) -> bool {
     if s.failure.0 != 0 {
         return false;
     }
+    let phase = s.phase;
     match s.state {
         WriterState::Stable => true,
         WriterState::WaitingForFreeze => phase == Phase::Prepare,
@@ -131,14 +134,25 @@ fn healthy(phase: Phase, s: &WriterStatus) -> bool {
     }
 }
 
-/// Evaluates writer health for one phase. At `Phase::Inventory`, `statuses` is ignored and
-/// only the required selectors are checked against the inventory. Later phases
+/// One [`WriterFinding::Failed`] for each unhealthy writer.
+pub(crate) fn failed(statuses: &[WriterStatus]) -> impl Iterator<Item = WriterFinding> {
+    statuses
+        .iter()
+        .filter(|s| !healthy(s))
+        .map(|s| WriterFinding::Failed(s.clone()))
+}
+
+/// Evaluates writer health for one phase of a create. At `Phase::Inventory`, `statuses`
+/// is ignored and only the required selectors are checked against the inventory. Later phases
 /// track every matching instance by ID, including multiple instances of one class.
 /// A missing or unhealthy required instance blocks creation. Other instances
-/// follow [`OtherWriters`]. Before completion, unavailable status is fatal under
-/// [`OtherWriters::Fail`] even with an empty inventory, or if any required writer
-/// matched. Otherwise it is a warning. The requester still treats failed backup
-/// operations such as PrepareForBackup as errors under any writer policy.
+/// follow [`OtherWriters`]. Unavailable status is fatal under [`OtherWriters::Fail`]
+/// even with an empty inventory, or if any required writer matched. Otherwise it is
+/// a warning. The requester still treats failed backup operations such as
+/// PrepareForBackup as errors under any writer policy.
+///
+/// Not for `Phase::Complete`: the data is committed by then, so a policy has nothing left to
+/// refuse. [`Completion::findings`](crate::Completion::findings) judges those statuses.
 #[cfg(any(windows, test))]
 pub(crate) fn decide(
     policy: &WriterPolicy,
@@ -158,11 +172,9 @@ pub(crate) fn decide(
     if phase == Phase::Inventory {
         return v;
     }
-    // After Complete the data is committed: everything is a warning.
-    let committed = phase == Phase::Complete;
-    let other_fatal = !committed && policy.others == OtherWriters::Fail;
+    let other_fatal = policy.others == OtherWriters::Fail;
     let push = |v: &mut Verdict, required: bool, f: WriterFinding| {
-        if !committed && (required || other_fatal) {
+        if required || other_fatal {
             v.fatal.push(f);
         } else {
             v.warnings.push(f);
@@ -201,7 +213,7 @@ pub(crate) fn decide(
         }
     }
     for s in list {
-        if !healthy(phase, s) {
+        if !healthy(s) {
             let required = required_ids.contains(&s.identity.instance_id);
             push(&mut v, required, WriterFinding::Failed(s.clone()));
         }
@@ -267,26 +279,24 @@ mod tests {
         assert_eq!(decide(&p, Phase::Prepare, &inv, &r).fatal.len(), 1);
     }
 
+    /// Either the state or the failure code is enough.
     #[test]
-    fn complete_phase_only_warns() {
+    fn failed_after_backup_complete() {
         let a = ident(1, 10, "A");
-        let p = policy(vec![WriterSelector::Name("A".into())], OtherWriters::Fail);
-        let r = StatusReport::Collected(vec![status(
-            &a,
-            Phase::Complete,
-            WriterState::FailedAtBackupComplete,
-            0,
-        )]);
-        let v = decide(&p, Phase::Complete, std::slice::from_ref(&a), &r);
-        assert!(v.fatal.is_empty());
-        assert_eq!(v.warnings.len(), 1);
-        let r = StatusReport::Collected(vec![status(
-            &a,
-            Phase::Complete,
-            WriterState::WaitingForBackupComplete,
-            0,
-        )]);
-        assert_eq!(decide(&p, Phase::Complete, &[a], &r), Verdict::default());
+        for (state, failure, bad) in [
+            (WriterState::Stable, 0, false),
+            (WriterState::WaitingForBackupComplete, 0, false),
+            (WriterState::Stable, -1, true),
+            (WriterState::WaitingForBackupComplete, -1, true),
+            (WriterState::FailedAtBackupComplete, 0, true),
+            (WriterState::FailedAtFreeze, 0, true),
+            (WriterState::Unknown, 0, true),
+        ] {
+            let s = status(&a, Phase::Complete, state, failure);
+            let expected = bad.then(|| WriterFinding::Failed(s.clone()));
+            let found: Vec<_> = failed(std::slice::from_ref(&s)).collect();
+            assert_eq!(found, Vec::from_iter(expected), "{state:?} {failure}");
+        }
     }
 
     #[test]
@@ -421,8 +431,5 @@ mod tests {
                 }
             }
         }
-        let v = decide(&none_fail, Phase::Complete, &[a], &unavailable());
-        assert!(v.fatal.is_empty());
-        assert_eq!(v.warnings.len(), 1);
     }
 }

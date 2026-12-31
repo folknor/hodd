@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::error::{CleanupIssue, CreateHistory, Error, HResult, set_label};
 use crate::path::ShadowMap;
-use crate::writer::{WriterFinding, WriterPolicy};
+use crate::writer::{self, WriterFinding, WriterPolicy};
 
 /// GUID in Windows memory layout (Data1..3 little-endian in [`Guid::to_bytes_le`]).
 /// `Display` is the canonical lowercase `{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}`; `FromStr`
@@ -205,8 +205,10 @@ pub struct WriterStatus {
     pub state: WriterState,
     pub raw_state: i32,
     pub failure: HResult,
-    /// Set when a finding about this writer was only a warning under the policy: the set
-    /// was returned degraded and this writer's data may not be application-consistent.
+    /// Set by the create when a finding about this writer was only a warning under the
+    /// policy: the set was returned degraded and this writer's data may not be
+    /// application-consistent. Always false on a [`Phase::Complete`] status, where it says
+    /// nothing about the data.
     pub consistency_unverified: bool,
 }
 
@@ -361,7 +363,7 @@ pub struct Completion {
     pub set_id: Guid,
     /// `BackupComplete` call and wait.
     pub notify: Result<(), Error>,
-    /// Writer statuses for [`Phase::Complete`] (diagnostics only).
+    /// Writer statuses for [`Phase::Complete`], judged by [`findings`](Self::findings).
     pub writers: StatusReport,
     /// Shadow copies VSS counted as deleted.
     pub deleted: i32,
@@ -376,8 +378,19 @@ impl Completion {
         self.notify.is_ok() && self.cleanup.is_empty()
     }
 
-    /// Everything worth telling an operator, one line each. There can be some while
-    /// [`ok`](Self::ok).
+    /// Writers with an unhealthy status after `BackupComplete`, whenever they failed. They take
+    /// nothing from [`ok`](Self::ok), which is about the release. An inventoried writer without a
+    /// status is no finding, unlike in a create. Its service may have stopped during a backup
+    /// of hours, and the backup no longer depends on it.
+    pub fn findings(&self) -> Vec<WriterFinding> {
+        match &self.writers {
+            StatusReport::Collected(statuses) => writer::failed(statuses).collect(),
+            StatusReport::NotCollected | StatusReport::Unavailable(_) => Vec::new(),
+        }
+    }
+
+    /// What went wrong other than [`findings`](Self::findings), one line each. There can be
+    /// some while [`ok`](Self::ok).
     pub fn problems(&self) -> Vec<String> {
         let mut lines = Vec::new();
         if let Err(e) = &self.notify {
@@ -480,9 +493,33 @@ mod tests {
             cleanup: Vec::new(),
         };
         assert!(done.ok() && done.problems().is_empty());
+        assert!(done.findings().is_empty());
+
+        done.writers = StatusReport::Collected(Vec::new());
+        assert!(done.findings().is_empty());
+
+        done.writers = StatusReport::Collected(vec![WriterStatus {
+            phase: Phase::Complete,
+            identity: WriterIdentity {
+                instance_id: Guid::NIL,
+                class_id: Guid::NIL,
+                name: "A".into(),
+            },
+            state: WriterState::FailedAtBackupComplete,
+            raw_state: 0,
+            failure: HResult::S_OK,
+            consistency_unverified: false,
+        }]);
+        assert!(done.ok() && done.problems().is_empty());
+        let findings: Vec<_> = done.findings().iter().map(ToString::to_string).collect();
+        assert_eq!(findings.len(), 1);
+        assert!(
+            findings[0].starts_with("writer `A` failed-at-backup-complete in the complete status"),
+            "{findings:?}"
+        );
 
         done.writers = StatusReport::Unavailable(ErrorKind::NoRoots.into());
-        assert!(done.ok());
+        assert!(done.ok() && done.findings().is_empty());
         assert_eq!(
             done.problems(),
             [

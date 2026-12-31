@@ -40,7 +40,8 @@ impl LogUnread for Result<Created, CreateError> {
 
 impl LogUnread for Completion {
     fn log_unread(&self) {
-        for line in self.problems() {
+        let findings = self.findings().into_iter().map(|f| f.to_string());
+        for line in findings.chain(self.problems()) {
             log::warn!(
                 "{}: unread completion: {line}",
                 crate::error::set_label(self.set_id)

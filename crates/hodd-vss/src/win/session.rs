@@ -195,7 +195,7 @@ impl<'com> Session<'com> {
         outcome.into_result(OP)
     }
 
-    /// A confirmed BackupComplete permits diagnostic writer-status collection. The abort is
+    /// The writers' status is collected only after a confirmed BackupComplete. The abort is
     /// disarmed directly before BackupComplete starts, so a panic after delivery never
     /// reaches AbortBackup, and is owed again only when the backup definitely did not
     /// complete: an expired deadline (the call never started), a failed initiating call, a

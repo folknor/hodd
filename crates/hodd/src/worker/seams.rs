@@ -17,7 +17,7 @@ use std::path::PathBuf;
 
 use crate::Binary;
 
-/// Fake VSS outcome (`ok`, `fail`, `hang`, `status-unavailable`, `lost`).
+/// Fake VSS outcome (`ok`, `fail`, `hang`, `status-unavailable`, `writer-failed`, `lost`).
 pub const FAKE_VSS: &str = "HODD_FAKE_VSS";
 /// File the fake VSS provider appends `create`, `create-failed`, `complete`, `abort` to.
 pub const FAKE_VSS_LOG: &str = "HODD_FAKE_VSS_LOG";
@@ -40,6 +40,8 @@ pub enum FakeVssMode {
     Hang,
     /// `complete` succeeds, but the writers' status cannot be read afterwards.
     StatusUnavailable,
+    /// `complete` succeeds, but a writer failed while it handled it.
+    WriterFailed,
     /// `complete` and `abort` end without an outcome.
     Lost,
 }
@@ -177,6 +179,7 @@ fn vss_from(get: Lookup) -> Result<VssSeams, String> {
             ("fail", FakeVssMode::Fail),
             ("hang", FakeVssMode::Hang),
             ("status-unavailable", FakeVssMode::StatusUnavailable),
+            ("writer-failed", FakeVssMode::WriterFailed),
             ("lost", FakeVssMode::Lost),
         ],
     )?;

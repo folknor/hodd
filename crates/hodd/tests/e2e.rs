@@ -1636,6 +1636,31 @@ fn a_clean_vss_release_still_reports_an_unavailable_writer_status() -> Result<()
     Ok(())
 }
 
+/// A writer that fails after the commit is a finding, shown by `status`, and changes nothing
+/// about the run.
+#[cfg(all(not(windows), feature = "test-seams"))]
+#[test]
+fn a_writer_that_fails_at_backup_complete_is_a_finding() -> Result<()> {
+    let e = Env::initialized()?;
+    e.write_config("required", "")?;
+    let mode = [("HODD_FAKE_VSS", Path::new("writer-failed"))];
+    let (code, err) = e.hodd_env(&["backup"], &mode)?;
+    assert_eq!(code, 0, "{err}");
+    let finding = "writer `Fake Writer` failed-at-backup-complete in the complete status (failure 0xFFFFFFFF)";
+    assert_eq!(err.matches(finding).count(), 1, "{err}");
+    let s = e.status()?;
+    assert_eq!(s["writer_findings"], serde_json::json!([finding]), "{s}");
+    assert_eq!(s["writers"][1]["phase"], "complete", "{s}");
+    assert_eq!(s["vss_release"], "completed", "{s}");
+    assert_eq!(s["quality"], "complete", "{s}");
+    assert_eq!(s["cleanup"], "ok", "{s}");
+    assert!(!s["warnings"].to_string().contains("Fake Writer"), "{s}");
+    let (code, out) = e.hodd(&["status"])?;
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out.matches(finding).count(), 1, "{out}");
+    Ok(())
+}
+
 /// A release whose outcome is lost claims neither an abort nor a completion.
 #[cfg(all(not(windows), feature = "test-seams"))]
 #[test]

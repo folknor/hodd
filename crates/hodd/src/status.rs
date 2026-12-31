@@ -152,8 +152,8 @@ pub struct WriterStatus {
     /// The writer's failure HRESULT, when not `S_OK`.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub failure: Option<String>,
-    /// A finding about this writer was only a warning under the policy: its data may not be
-    /// application-consistent.
+    /// A finding about this writer was only a warning under the policy when the set was
+    /// created: its data may not be application-consistent. Always false in phase `complete`.
     pub consistency_unverified: bool,
 }
 
@@ -224,8 +224,8 @@ pub struct Status {
     pub vss_release: Option<VssRelease>,
     /// Writer statuses after Prepare, Snapshot and (when completed) BackupComplete.
     pub writers: Vec<WriterStatus>,
-    /// Writer findings under the `vss-writers` policy: non-fatal ones of a used set, or
-    /// the fatal ones that failed the set.
+    /// Writer findings: those of a used set that the `vss-writers` policy accepted and the
+    /// writers unhealthy after BackupComplete, or the fatal ones that failed the set.
     pub writer_findings: Vec<String>,
     pub summary: Summary,
     pub errors: Vec<String>,

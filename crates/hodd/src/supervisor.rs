@@ -24,6 +24,7 @@ use hodd_repo::SnapshotListing;
 use hodd_repo::jiff::{Timestamp, tz::TimeZone};
 use hodd_repo::repofile::SnapshotFile;
 use hodd_source::ValidatedExcludes;
+use hodd_vss::WriterFinding;
 
 use crate::config::{Config, HookWhen, OnFailure, ValidatedRoots, VssMode};
 use crate::deadline::{Cutoff, Deadline};
@@ -1412,9 +1413,8 @@ impl Run<'_> {
                 let c = set.created();
                 self.vss = Vss::Used;
                 self.writers.extend(c.writers.iter().map(Into::into));
-                self.writer_findings
-                    .extend(c.findings.iter().map(ToString::to_string));
                 let label = c.label();
+                self.accept_findings(&label, &c.findings);
                 for warning in c.details() {
                     self.diagnostics.warn(format!("{label}: {warning}"));
                 }
@@ -1422,6 +1422,15 @@ impl Run<'_> {
                 self.vss_set = Some(set);
                 Ok(resolver)
             }
+        }
+    }
+
+    /// Records findings that change nothing about the run. They are not `warnings`: a writer
+    /// that is always unhealthy brings one with every run.
+    fn accept_findings(&mut self, label: &str, findings: &[WriterFinding]) {
+        for finding in findings {
+            log::warn!("{label}: {finding}");
+            self.writer_findings.push(finding.to_string());
         }
     }
 
@@ -1498,6 +1507,7 @@ impl Run<'_> {
                     _ => Cleanup::Warnings,
                 });
                 self.writers.extend(f.writers().iter().map(Into::into));
+                self.accept_findings(&label, &f.findings());
                 // Also for a release that is ok: the writers' status may be unknown.
                 for message in f.messages() {
                     self.diagnostics.warn(format!("{label}: {message}"));

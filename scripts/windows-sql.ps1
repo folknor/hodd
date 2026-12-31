@@ -120,7 +120,8 @@ WHERE database_name = N'$db' AND backup_set_id > $before;
                 Tee-Object -FilePath (Join-Path $Logs 'sql-vss-history.txt')
             $writer = @($status.writers | Where-Object name -eq 'SqlServerWriter')
             if (-not $writer -or -not ($writer | Where-Object phase -eq 'complete') -or
-                ($writer | Where-Object { $_.failure -or $_.consistency_unverified })) {
+                ($writer | Where-Object { $_.failure -or $_.consistency_unverified }) -or
+                ($status.writer_findings -like 'writer ?SqlServerWriter? *')) {
                 throw 'SqlServerWriter participation could not be verified, so the history result is inconclusive'
             }
             if ($added -gt 1 -or $added -ne $copyOnly) {

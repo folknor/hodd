@@ -61,7 +61,15 @@ impl Finished {
         }
     }
 
-    /// What to report, one line each. There can be some while [`ok`](Self::ok).
+    /// Writers unhealthy after `BackupComplete`. There can be some while [`ok`](Self::ok).
+    pub fn findings(&self) -> Vec<WriterFinding> {
+        match self {
+            Self::Completed(c) => c.findings(),
+            Self::Aborted(_) | Self::Lost(_) => Vec::new(),
+        }
+    }
+
+    /// What else to report, one line each. There can be some while [`ok`](Self::ok).
     pub fn messages(&self) -> Vec<String> {
         match self {
             Self::Completed(c) => c.problems(),
@@ -552,9 +560,9 @@ mod fake {
         ..Guid::NIL
     };
 
-    fn writer(state: WriterState, failure: HResult) -> WriterStatus {
+    fn writer(phase: Phase, state: WriterState, failure: HResult) -> WriterStatus {
         WriterStatus {
-            phase: Phase::Snapshot,
+            phase,
             identity: WriterIdentity {
                 instance_id: Guid::NIL,
                 class_id: Guid::NIL,
@@ -574,6 +582,7 @@ mod fake {
         let mut attempt = AttemptError::new(ErrorKind::Writers {
             phase: Phase::Snapshot,
             findings: vec![WriterFinding::Failed(writer(
+                Phase::Snapshot,
                 WriterState::FailedAtFreeze,
                 failed,
             ))],
@@ -629,7 +638,7 @@ mod fake {
                 mode: self.mode,
                 log: self.log.clone(),
                 created: Created {
-                    writers: vec![writer(WriterState::Stable, HResult::S_OK)],
+                    writers: vec![writer(Phase::Snapshot, WriterState::Stable, HResult::S_OK)],
                     ..super::empty_set(SET)
                 },
             }))
@@ -666,16 +675,20 @@ mod fake {
             ResolverSpec::Live
         }
         fn complete(self: Box<Self>, _deadline: std::time::Instant) -> Box<dyn Pending> {
-            let writers = if self.mode == FakeVssMode::StatusUnavailable {
-                StatusReport::Unavailable(
+            let writers = match self.mode {
+                FakeVssMode::StatusUnavailable => StatusReport::Unavailable(
                     ErrorKind::Timeout {
                         op: "GatherWriterStatus",
                         cancel: None,
                     }
                     .into(),
-                )
-            } else {
-                StatusReport::NotCollected
+                ),
+                FakeVssMode::WriterFailed => StatusReport::Collected(vec![writer(
+                    Phase::Complete,
+                    WriterState::FailedAtBackupComplete,
+                    HResult(-1),
+                )]),
+                _ => StatusReport::NotCollected,
             };
             self.finish(
                 "complete",
