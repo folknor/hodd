@@ -116,6 +116,8 @@ struct Measurements {
     stages: [Stats; STAGES],
     /// Payload held at all the points measured: tickets, packs being assembled and trees.
     retained: Level,
+    /// Of that, what the packers hold: neither file results nor retained trees.
+    packed: Level,
     trees_retained: Level,
     index_pending: Level,
     requested: Option<Instant>,
@@ -126,6 +128,16 @@ struct Measurements {
 }
 
 impl Measurements {
+    /// Sets what is held in all, after the change to the stage or the trees it comes from.
+    fn retain(&mut self, bytes: usize) {
+        _ = self.retained.set(bytes);
+        let files = &self.stages[Stage::Files as usize];
+        let results = files.completed_before_yield.bytes + files.handoff_after_yield.bytes;
+        _ = self
+            .packed
+            .set(bytes.saturating_sub(results + self.trees_retained.current));
+    }
+
     /// Whether a packer whose writer is stuck holds all it can: a blob in every slot
     /// before the compressors, a result in each of them, one result handed on, and behind
     /// the pack being written a full queue and one more pack.
@@ -264,11 +276,18 @@ impl Edges {
         )
     }
 
-    /// The most payload bytes, retained tree bytes and pending index entries held.
+    /// The most finished items of `stage` that waited for their ordered yield at once, and
+    /// the most bytes such items held.
+    pub(super) fn waiting_results(&self, stage: Stage) -> (usize, usize) {
+        let waiting = self.sink().stages[stage as usize].completed_before_yield;
+        (waiting.peak, waiting.peak_bytes)
+    }
+
+    /// The most payload bytes in the packers, retained tree bytes and pending index entries held.
     pub(super) fn peaks(&self) -> (usize, usize, usize) {
         let sink = self.sink();
         (
-            sink.retained.peak,
+            sink.packed.peak,
             sink.trees_retained.peak,
             sink.index_pending.peak,
         )
@@ -297,7 +316,7 @@ impl Observer for Edges {
             .checked_sub(assembled)
             .expect("assembled pack bytes underflow")
             + bytes;
-        _ = sink.retained.set(retained);
+        sink.retain(retained);
         drop(sink);
         Some(Box::new(EdgeTicket {
             edges: self.clone(),
@@ -324,7 +343,7 @@ impl Observer for Edges {
             .checked_sub(before)
             .expect("retained tree bytes underflow")
             + bytes;
-        _ = sink.retained.set(retained);
+        sink.retain(retained);
     }
 
     fn index_pending(&self, blobs: usize) {
@@ -369,7 +388,7 @@ impl Ticket for EdgeTicket {
             .checked_sub(self.bytes)
             .expect("retained ticket bytes underflow")
             + bytes;
-        _ = sink.retained.set(retained);
+        sink.retain(retained);
         drop(sink);
         self.state = Some(state);
         self.bytes = bytes;
@@ -403,6 +422,6 @@ impl Ticket for EdgeTicket {
             .current
             .checked_sub(self.bytes)
             .expect("retained ticket bytes underflow");
-        _ = sink.retained.set(retained);
+        sink.retain(retained);
     }
 }

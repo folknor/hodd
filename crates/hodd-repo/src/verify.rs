@@ -640,11 +640,11 @@ impl Harness {
                     matches!(writes.as_slice(), [write] if write.kind == BlobType::Data && !write.published)
                 }
                 Fault::FilePanic => {
-                    // The panicking head holds its slot. At most the other two readers
-                    // can contribute one 16 KiB file each, enough for one full data
-                    // pack. Ordered handoff prevents them from completing a tree.
-                    writes.is_empty()
-                        || matches!(writes.as_slice(), [write] if write.kind == BlobType::Data && write.published)
+                    // The other readers go on behind the panicking head until they see
+                    // the stop. Ordered handoff prevents them from completing a tree.
+                    writes
+                        .iter()
+                        .all(|write| write.kind == BlobType::Data && write.published)
                 }
                 Fault::SlowWriter => {
                     !writes.is_empty() && writes.iter().all(|write| write.published)

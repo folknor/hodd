@@ -22,11 +22,17 @@
 //! target within the backup's policies. The pipeline benchmark evaluates it for the
 //! blobs it saw and fails if the pipeline held more.
 //!
+//! What the file readers have finished waits for the items before it. It holds no file
+//! content, only chunk IDs, attributes and the trees of the next paragraph, and has a budget
+//! of its own: no item is admitted while the results hold [`FILE_WINDOW_BYTES`], so they
+//! exceed it by at most one result for each reader. Paths and the fixed size of the up to
+//! [`FILE_WINDOW_ITEMS`] items come on top.
+//!
 //! A damaged repository adds to this. A directory whose parent tree has no readable live
 //! copy carries the bytes of a marked copy from the parent match to the tree archiver: at
 //! most one tree for each item in the second walk queue, one in the parent match's hand,
-//! one for each file reader, one handed on and one being added. Each is as large as the
-//! parent's tree was, whatever the size of the trees built now.
+//! what the budget of the finished results admits, one handed on and one being added. Each
+//! is as large as the parent's tree was, whatever the size of the trees built now.
 //!
 //! Index entries are a separate budget, `MAX_PENDING_INDEX_BLOBS`. With two writers, a
 //! batch can cross the threshold by up to two packs while waiting for the upload lock.
@@ -35,8 +41,8 @@
 //!
 //! Payload lengths exclude allocation slack, plaintext header and index
 //! serialization scratch, codec workspace, backend buffering, tree construction,
-//! per-file chunk IDs, and what grows with the backup or the repository: the loaded
-//! index and the admitted ID sets.
+//! chunk IDs outside the finished file results, and what grows with the backup or the
+//! repository: the loaded index and the admitted ID sets.
 
 use std::time::Duration;
 
@@ -56,11 +62,20 @@ pub(crate) const RENDEZVOUS_CAPACITY: usize = 0;
 /// for each chunk of the file. The parent tree the ids were copied from may be gone by then.
 pub(crate) const WALK_QUEUE: usize = 16;
 
+/// Walk items the file readers may take before the oldest of them is done: how far they look
+/// past a long file for more to read. Most of a walk needs no reading, markers of directories
+/// and files reused from the parent, so this is much more than there are readers.
+pub(crate) const FILE_WINDOW_ITEMS: usize = 1024;
+
+/// The readers take no further item while their finished results hold this much. It is the
+/// chunk IDs of about 512 GiB in chunks of 1 MiB.
+pub(crate) const FILE_WINDOW_BYTES: usize = 16 * MIB_USIZE;
+
 /// The most entries of a source that wait to be opened.
 ///
 /// Each of the two walk stages has its queue and one entry in hand, and each file reader has
-/// one. An entry may hold a handle of its directory through its
-/// [`ReadSourceEntry::open`](crate::ReadSourceEntry).
+/// one. A reader is done with an entry's opener before it takes the next entry. An entry may
+/// hold a handle of its directory through its [`ReadSourceEntry::open`](crate::ReadSourceEntry).
 pub const MAX_UNOPENED_ENTRIES: usize = 2 * (WALK_QUEUE + 1) + super::MAX_FILE_READERS;
 
 /// Retained serialized trees available to repair failed parent reads, with a fixed charge for
@@ -144,7 +159,7 @@ mod tests {
         };
         let total = packer(widths.file_readers.get(), widths.data_compressors.get())
             + packer(1, widths.tree_compressors.get())
-            + MAX_SKIPPED_TREE_BYTES as u64;
+            + (MAX_SKIPPED_TREE_BYTES + FILE_WINDOW_BYTES) as u64;
 
         let ceiling = 2560 * MIB_USIZE as u64;
         assert!(

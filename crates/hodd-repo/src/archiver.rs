@@ -15,7 +15,7 @@ use crate::{
     observe::{Stage, Work},
     parallelism::{
         Parallelism,
-        budget::{RENDEZVOUS_CAPACITY, WALK_QUEUE},
+        budget::{FILE_WINDOW_BYTES, FILE_WINDOW_ITEMS, RENDEZVOUS_CAPACITY, WALK_QUEUE},
     },
 };
 
@@ -23,7 +23,7 @@ use crate::{
     archiver::{
         expected::ExpectedFiles,
         file_archiver::{FileArchiver, FileError},
-        parent::Parent,
+        parent::{DirWithParent, Parent},
         tree::{TreeIterator, TreeType},
         tree_archiver::TreeArchiver,
     },
@@ -42,6 +42,7 @@ use crate::{
         ReadGlobalIndex,
         indexer::{Indexer, SharedIndexer},
     },
+    pipeline::Window,
     repofile::{
         RepoConfig,
         snapshotfile::{SnapshotFile, UNREPAIRED_TREES_TAG},
@@ -395,10 +396,18 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
             let iter = pipeline.readahead(iter, WALK_QUEUE);
             let observer = cancel.observer();
             let iter = iter.map(move |item| Work::track(observer, Stage::Files, item, 0));
-            // archive files in parallel
-            let iter = pipeline.ordered_map(
+            // Archive files in parallel. A finished result holds no file content, so many may
+            // wait behind a long file while the readers go on past directory markers, reused
+            // files and short ones to the next long file.
+            let window = Window {
+                items: FILE_WINDOW_ITEMS,
+                bytes: FILE_WINDOW_BYTES,
+                weigh: |item: &Work<_>| file_result_bytes(item.item()),
+            };
+            let iter = pipeline.ordered_window(
                 iter,
                 readers,
+                window,
                 |item| {
                     item.run(
                         |item| match item {
@@ -408,7 +417,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
                                 TreeType::Other(self.file_archiver.process(entry, diagnostics))
                             }
                         },
-                        file_output_bytes,
+                        file_result_bytes,
                     )
                 },
                 Work::yielded,
@@ -570,17 +579,38 @@ fn with_index_save_failure(err: Box<RusticError>, save: &RusticError) -> Box<Rus
 /// The most of a failed index save that the error of a stopped backup quotes.
 const INDEX_SAVE_FAILURE_BYTES: usize = 1024;
 
-/// The bytes a file stage result holds for the observer: its content list.
-fn file_output_bytes<U>(
-    item: &TreeType<Result<tree_archiver::FinishedEntry, FileError>, U>,
+/// What a file stage result holds that can be large: the ids of its chunks, its attributes
+/// (a Windows security descriptor is one) and the marked copy of a damaged parent tree.
+fn file_result_bytes(
+    item: &TreeType<Result<tree_archiver::FinishedEntry, FileError>, DirWithParent>,
 ) -> usize {
-    match item {
-        TreeType::Other(Ok((_, node, _))) => node
-            .content
-            .as_ref()
-            .map_or(0, |ids| ids.capacity() * size_of::<DataId>()),
-        _ => 0,
-    }
+    let (node, marked) = match item {
+        TreeType::NewTree((_, node, dir)) => (
+            node,
+            dir.failure
+                .as_ref()
+                .and_then(|failure| failure.marked.as_ref())
+                .map_or(0, bytes::Bytes::len),
+        ),
+        TreeType::Other(Ok((_, node, _))) => (node, 0),
+        TreeType::Other(Err(_)) | TreeType::EndTree => return 0,
+    };
+    let ids = node
+        .content
+        .as_ref()
+        .map_or(0, |ids| ids.capacity() * size_of::<DataId>());
+    let generic: usize = node
+        .generic_attributes
+        .values()
+        .map(|value| value.get().len())
+        .sum();
+    let extended: usize = node
+        .meta
+        .extended_attributes
+        .iter()
+        .map(|attribute| attribute.name.len() + attribute.value.as_ref().map_or(0, Vec::len))
+        .sum();
+    ids + generic + extended + marked
 }
 
 #[cfg(test)]
@@ -853,8 +883,9 @@ mod tests {
         );
         // Count completed packs, the failed write, the writer queue and the pack
         // being assembled. Each input is one blob. Beyond the pack assembly there
-        // are two ordered windows, three handoffs in the data packer, and the
-        // two walk stages with their queues.
+        // are the readers and compressors with one blob each, three handoffs in the
+        // data packer, and the two walk stages with their queues. Files waiting for
+        // their ordered yield have handed on their blobs and are counted with those.
         assert!(pulled >= (completed_packs + 1) * FILES_PER_PACK);
         if distinct < FAILURE_TEST_FILES {
             // The callback runs before the stop flag is set. Snapshot the
@@ -1574,6 +1605,88 @@ mod tests {
         let payload = caught.expect_err("the walk panic was lost");
         assert_eq!(payload.downcast_ref::<&str>(), Some(&WALK_PANIC));
         assert_eq!(source.openers.0.lock().unwrap().live, 0);
+    }
+
+    /// Opens once as many long files are open as there are readers.
+    struct LongOpener(Option<Arc<(Mutex<usize>, std::sync::Condvar)>>);
+
+    impl crate::ReadSourceOpen for LongOpener {
+        type Reader = std::io::Empty;
+
+        fn open(self) -> RusticResult<Self::Reader> {
+            if let Some(shared) = self.0 {
+                let (open, changed) = &*shared;
+                *open.lock().unwrap() += 1;
+                changed.notify_all();
+                let alone = changed
+                    .wait_timeout_while(open.lock().unwrap(), Duration::from_secs(5), |n| *n < 3)
+                    .unwrap()
+                    .1
+                    .timed_out();
+                if alone {
+                    return Err(RusticError::new(ErrorKind::Internal, "read alone"));
+                }
+            }
+            Ok(std::io::empty())
+        }
+    }
+
+    /// Three directories, each with a long file and short ones after it.
+    struct LongFiles;
+
+    impl ReadSource for LongFiles {
+        type Open = LongOpener;
+        type Iter =
+            Box<dyn Iterator<Item = Result<ReadSourceEntry<Self::Open>, ReadSourceError>> + Send>;
+
+        fn roots(&self) -> &[PathBuf] {
+            &SRC[..]
+        }
+
+        fn entries(&self) -> Self::Iter {
+            let shared = Arc::default();
+            below_src((0..3).flat_map(move |dir| {
+                let directory = SRC[0].join(format!("d{dir}"));
+                let mut entries: Vec<_> = ReadSourceEntry::synthesised_directory(&directory)
+                    .into_iter()
+                    .map(Ok)
+                    .collect();
+                entries.extend((0..10).map(|i| {
+                    let name = OsString::from(format!("f{i}"));
+                    Ok(ReadSourceEntry {
+                        path: directory.join(&name),
+                        node: Node::new_node(&name, NodeType::File, Metadata::default()),
+                        open: Some(LongOpener((i == 0).then(|| Arc::clone(&shared)))),
+                    })
+                }));
+                entries
+            }))
+        }
+    }
+
+    /// The readers go past the directory markers and the short files behind a long file to the
+    /// next long ones.
+    #[test]
+    fn long_files_in_their_own_directories_are_read_at_once() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let repo = new_repo(&dir);
+        let diagnostics = crate::diagnostics::Recorded::default();
+        let snap = crate::commands::backup::prepare_archive(
+            &repo,
+            &BackupOptions::default(),
+            None,
+            None,
+            Parallelism::for_cores(4),
+        )?
+        .run(
+            &LongFiles,
+            SnapshotOptions::default().to_snapshot()?,
+            &diagnostics,
+        )
+        .0?;
+        assert_eq!(diagnostics.source_errors(), []);
+        assert_eq!(snap.summary.unwrap().total_files_processed, 30);
+        Ok(())
     }
 
     /// The files at these paths, each with the bytes `x`, under a listed directory where

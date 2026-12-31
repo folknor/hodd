@@ -4,9 +4,9 @@ use std::{
     num::NonZeroUsize,
     panic::resume_unwind,
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
-        mpsc::sync_channel,
+        mpsc::{Receiver, channel, sync_channel},
     },
     thread::{self, Scope, ScopedJoinHandle},
 };
@@ -102,13 +102,10 @@ impl<'s> Pipeline<'s, '_> {
         rx.into_iter()
     }
 
-    /// Each worker owns one slot from before pulling input through ordered
-    /// yield. Announce the slot under the input lock, then transform outside
-    /// it. Only the consumer can release the slot. Thus the order queue can
-    /// never fill beyond the worker count, even with a stalled head. A slow input keeps
-    /// every idle worker waiting and the pulling one from its transform, so it belongs
-    /// behind a [`Self::readahead`]. `yielded` sees each
-    /// result as the consumer takes it, before its slot is released.
+    /// Runs `transform` on `workers` threads and yields the results in input order. No more
+    /// items than workers are between their pull and their ordered yield, also behind a
+    /// stalled head, so no more results than workers hold payload. The workers share those
+    /// places. `yielded` sees each result as the consumer takes it, before its place is free.
     pub(crate) fn ordered_map<I, F, T>(
         &mut self,
         input: I,
@@ -121,49 +118,190 @@ impl<'s> Pipeline<'s, '_> {
         F: Fn(I::Item) -> T + Send + Sync + 's,
         T: Send + 's,
     {
-        let workers = workers.get();
+        let window = Window {
+            items: workers.get(),
+            bytes: usize::MAX,
+            weigh: |_| 0,
+        };
+        self.ordered_window(input, workers, window, transform, yielded)
+    }
+
+    /// Like [`Self::ordered_map`], but a worker leaves its result in the item's place in the
+    /// order and goes on with the next item, as long as `window` has room. For results that
+    /// are small beside the work on some of the items: an item without work, or a short one,
+    /// then keeps no worker waiting behind a long one.
+    ///
+    /// A place is reserved and the item pulled and announced under the input lock, so the
+    /// order is that of the input and nothing is pulled without a place. The transform runs
+    /// outside the lock. A result is published without waiting, whatever it weighs: the
+    /// oldest item always has a place, so the consumer always gets to free one. The results
+    /// may thus exceed the window's bytes by one for each worker.
+    ///
+    /// Dropping the output, or its end, admits nothing more. One pull that was admitted
+    /// before may still begin. A slow input keeps every idle worker waiting and the pulling
+    /// one from its transform, so it belongs behind a [`Self::readahead`].
+    pub(crate) fn ordered_window<I, F, T>(
+        &mut self,
+        input: I,
+        workers: NonZeroUsize,
+        window: Window<T>,
+        transform: F,
+        yielded: fn(T) -> T,
+    ) -> impl Iterator<Item = T> + Send + 's + use<'s, I, F, T>
+    where
+        I: Iterator + Send + 's,
+        F: Fn(I::Item) -> T + Send + Sync + 's,
+        T: Send + 's,
+    {
+        assert!(
+            window.items > 0 && window.bytes > 0,
+            "a window without room"
+        );
+        let gate = Arc::new(Gate {
+            admitted: Mutex::default(),
+            changed: Condvar::new(),
+            window,
+        });
         let input = Arc::new(Mutex::new(input.fuse()));
         let transform = Arc::new(transform);
-        let (announce, order) = sync_channel(workers);
-        let mut slots = Vec::with_capacity(workers);
-        for id in 0..workers {
-            let (send, result) = sync_channel(1);
-            let (release, ready) = sync_channel(1);
-            slots.push((result, release));
+        // The gate bounds what is announced.
+        let (announce, order) = channel();
+        for _ in 0..workers.get() {
             let input = Arc::clone(&input);
             let transform = Arc::clone(&transform);
+            let gate = Arc::clone(&gate);
             let announce = announce.clone();
             self.spawn(move |stop| {
-                loop {
-                    let item = {
-                        // A poisoned input is already unwinding on another worker.
-                        let Ok(mut input) = input.lock() else { break };
-                        if stop.requested() {
-                            break;
-                        }
-                        let Some(item) = input.next() else { break };
-                        if stop.requested() || announce.send(id).is_err() {
-                            break;
-                        }
-                        item
-                    };
-                    if send.send(transform(item)).is_err() || ready.recv().is_err() {
+                let admit = || {
+                    // A poisoned input is already unwinding on another worker.
+                    let mut input = input.lock().ok()?;
+                    if !gate.reserve() || stop.requested() {
+                        return None;
+                    }
+                    let item = input.next()?;
+                    if stop.requested() {
+                        return None;
+                    }
+                    let (publish, result) = sync_channel(1);
+                    announce.send(result).ok()?;
+                    drop(input);
+                    Some((item, publish))
+                };
+                while let Some((item, publish)) = admit() {
+                    let result = transform(item);
+                    let weight = gate.charge(&result);
+                    if publish.send((result, weight)).is_err() {
                         break;
                     }
                 }
+                // Whatever ended this worker ends the input for all of them.
+                gate.close();
             });
         }
-        // Waiting for the next input never holds up an announced result.
-        // Dropping this iterator also disconnects every worker waiting for
-        // its release, including completed slots behind a panicking head.
-        std::iter::from_fn(move || {
-            let id = order.recv().ok()?;
-            let (result, release) = &slots[id];
-            let item = result.recv().ok()?;
-            let item = yielded(item);
-            _ = release.send(());
-            Some(item)
-        })
+        Ordered {
+            order,
+            gate,
+            yielded,
+        }
+        .fuse()
+    }
+}
+
+/// How far the workers of an ordered map may run ahead of its consumer.
+pub(crate) struct Window<T> {
+    /// The most items between their pull and their ordered yield.
+    pub(crate) items: usize,
+    /// No further item gets a place while finished results weigh this much.
+    pub(crate) bytes: usize,
+    /// What a result weighs.
+    pub(crate) weigh: fn(&T) -> usize,
+}
+
+#[derive(Default)]
+struct Admitted {
+    items: usize,
+    bytes: usize,
+    closed: bool,
+}
+
+/// Admits items to an ordered map while its [`Window`] has room.
+struct Gate<T> {
+    admitted: Mutex<Admitted>,
+    changed: Condvar,
+    window: Window<T>,
+}
+
+impl<T> Gate<T> {
+    fn admitted(&self) -> MutexGuard<'_, Admitted> {
+        self.admitted.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits for a place and takes it. `false` once the map is closed.
+    fn reserve(&self) -> bool {
+        let mut admitted = self
+            .changed
+            .wait_while(self.admitted(), |admitted| {
+                !admitted.closed
+                    && (admitted.items >= self.window.items || admitted.bytes >= self.window.bytes)
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        if admitted.closed {
+            return false;
+        }
+        admitted.items += 1;
+        true
+    }
+
+    /// Adds a finished result, which keeps its place, and returns what it weighs.
+    fn charge(&self, result: &T) -> usize {
+        let bytes = (self.window.weigh)(result);
+        self.admitted().bytes += bytes;
+        bytes
+    }
+
+    /// Frees the place of a result that was charged `bytes`.
+    fn release(&self, bytes: usize) {
+        let mut admitted = self.admitted();
+        admitted.items -= 1;
+        admitted.bytes -= bytes;
+        drop(admitted);
+        self.changed.notify_one();
+    }
+
+    fn close(&self) {
+        self.admitted().closed = true;
+        self.changed.notify_all();
+    }
+}
+
+/// The results of an ordered map in input order. Waiting for the next input never holds up a
+/// result that was announced.
+struct Ordered<T> {
+    order: Receiver<Receiver<(T, usize)>>,
+    gate: Arc<Gate<T>>,
+    yielded: fn(T) -> T,
+}
+
+impl<T> Iterator for Ordered<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        // The result of a worker that panicked never comes. It ends the output, also if the
+        // caller keeps this iterator.
+        let Some((result, weight)) = self.order.recv().ok().and_then(|item| item.recv().ok())
+        else {
+            self.gate.close();
+            return None;
+        };
+        let result = (self.yielded)(result);
+        self.gate.release(weight);
+        Some(result)
+    }
+}
+
+impl<T> Drop for Ordered<T> {
+    fn drop(&mut self) {
+        self.gate.close();
     }
 }
 
@@ -172,7 +310,7 @@ mod tests {
     use std::{
         convert::identity,
         panic::{AssertUnwindSafe, catch_unwind, panic_any},
-        sync::{PoisonError, atomic::AtomicUsize},
+        sync::atomic::AtomicUsize,
         time::Duration,
     };
 
@@ -385,5 +523,113 @@ mod tests {
         assert_eq!(payload.downcast_ref::<u32>(), Some(&123));
         assert!(cancel.is_set() && cancel.take_cause().is_none());
         Ok(())
+    }
+
+    /// Workers pass a stalled head until the window is full, and no further.
+    #[test]
+    fn a_wide_window_passes_a_stalled_head() -> Result<()> {
+        for (bytes, admitted) in [(usize::MAX, 8), (3, 4)] {
+            let pulls = AtomicUsize::new(0);
+            let input = (0..100).inspect(|_| {
+                _ = pulls.fetch_add(1, Ordering::SeqCst);
+            });
+            let (release, wait) = sync_channel(1);
+            let wait = Mutex::new(wait);
+            let (finished, tail) = sync_channel(100);
+            run(&Cancel::default(), None, |pipeline| -> Result<()> {
+                let window = Window {
+                    items: 8,
+                    bytes,
+                    weigh: |_: &i32| 1,
+                };
+                let mut output = pipeline.ordered_window(
+                    input,
+                    NonZeroUsize::new(2).unwrap(),
+                    window,
+                    |i| {
+                        if i == 0 {
+                            // The consumer's timeouts end this wait too.
+                            _ = wait.lock().unwrap().recv();
+                        }
+                        assert!(finished.send(()).is_ok());
+                        i
+                    },
+                    identity,
+                );
+                for _ in 1..admitted {
+                    tail.recv_timeout(TIMEOUT)?;
+                }
+                // Time for one item too many.
+                assert!(tail.recv_timeout(Duration::from_millis(50)).is_err());
+                assert_eq!(pulls.load(Ordering::SeqCst), admitted);
+                release.send(())?;
+                assert!(output.by_ref().eq(0..100));
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// An output that is dropped, or that ended at a panic and is kept, admits nothing more,
+    /// though the window has room.
+    #[test]
+    fn a_closed_window_admits_nothing() {
+        for panics in [false, true] {
+            let pulls = AtomicUsize::new(0);
+            let input = (0..10_000).inspect(|_| {
+                _ = pulls.fetch_add(1, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(1));
+            });
+            let caught = catch_unwind(AssertUnwindSafe(|| {
+                run(&Cancel::default(), None, |pipeline| {
+                    let window = Window {
+                        items: 10_000,
+                        bytes: usize::MAX,
+                        weigh: |_: &i32| 1,
+                    };
+                    let mut output = pipeline.ordered_window(
+                        input,
+                        NonZeroUsize::new(2).unwrap(),
+                        window,
+                        |i| {
+                            if panics && i == 1 {
+                                panic_any(123_u32);
+                            }
+                            i
+                        },
+                        identity,
+                    );
+                    assert_eq!(output.next(), Some(0));
+                    if panics {
+                        assert_eq!((output.next(), output.next()), (None, None));
+                    }
+                    let kept = panics.then_some(output);
+                    // One pull admitted before may still run.
+                    let closed_at = pulls.load(Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(50));
+                    assert!(pulls.load(Ordering::SeqCst) <= closed_at + 1);
+                    drop(kept);
+                });
+            }));
+            assert_eq!(caught.is_err(), panics);
+            if let Err(payload) = caught {
+                assert_eq!(payload.downcast_ref::<u32>(), Some(&123));
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_input_ends_a_window_smaller_than_its_workers() {
+        run(&Cancel::default(), None, |pipeline| {
+            let window = Window {
+                items: 1,
+                bytes: usize::MAX,
+                weigh: |_: &i32| 1,
+            };
+            let workers = NonZeroUsize::new(4).unwrap();
+            let mut output =
+                pipeline.ordered_window(std::iter::empty(), workers, window, identity, identity);
+            assert_eq!(output.next(), None);
+        });
     }
 }

@@ -33,7 +33,10 @@ use crate::{
     observe::{Observer, SourceWork, Stage, Ticket},
     parallelism::{
         Parallelism,
-        budget::{MAX_PENDING_INDEX_BLOBS, MAX_SKIPPED_TREE_BYTES, PackerPayload},
+        budget::{
+            FILE_WINDOW_BYTES, FILE_WINDOW_ITEMS, MAX_PENDING_INDEX_BLOBS, MAX_SKIPPED_TREE_BYTES,
+            PackerPayload,
+        },
     },
     repofile::{ConfigFile, RepoConfig, configfile::Chunker},
     units::MIB_U32,
@@ -622,13 +625,19 @@ fn check_budget(sink: &Sink, edges: &Edges, config: &RepoConfig) -> Result<Value
     };
     let data = ceiling(BlobType::Data, &sink.data_packs);
     let trees = ceiling(BlobType::Tree, &sink.tree_packs);
-    let total = data + trees + MAX_SKIPPED_TREE_BYTES as u64;
-    let (payload, trees_retained, index_pending) = edges.peaks();
-    // Room the skipped trees left unused must not hide a packer that holds too much.
+    let total = data + trees + (MAX_SKIPPED_TREE_BYTES + FILE_WINDOW_BYTES) as u64;
+    let (waiting, waiting_bytes) = edges.waiting_results(Stage::Files);
+    let (_, largest_result) = edges.largest_blob(Stage::Files);
+    // Each reader may finish one more result after the window is full.
+    let window = FILE_WINDOW_BYTES as u64 + sink.workers.file_readers.get() as u64 * largest_result;
     ensure!(
-        payload as u64 <= data + trees + trees_retained as u64
-            && trees_retained <= MAX_SKIPPED_TREE_BYTES,
-        "the archive held {payload} payload bytes with {trees_retained} of skipped trees, over the budget of {total}"
+        waiting <= FILE_WINDOW_ITEMS && waiting_bytes as u64 <= window,
+        "{waiting} file results of {waiting_bytes} bytes waited, over the budget of {FILE_WINDOW_ITEMS} and {window}"
+    );
+    let (packed, trees_retained, index_pending) = edges.peaks();
+    ensure!(
+        packed as u64 <= data + trees && trees_retained <= MAX_SKIPPED_TREE_BYTES,
+        "the packers held {packed} bytes, over the budget of {data} and {trees}, or the skipped trees {trees_retained}"
     );
     ensure!(
         index_pending <= MAX_PENDING_INDEX_BLOBS,
@@ -638,14 +647,15 @@ fn check_budget(sink: &Sink, edges: &Edges, config: &RepoConfig) -> Result<Value
         "data_packer_bytes": data,
         "tree_packer_bytes": trees,
         "skipped_tree_bytes": MAX_SKIPPED_TREE_BYTES,
+        "file_result_bytes": FILE_WINDOW_BYTES,
         "payload_bytes": total,
         "index_pending_blobs": MAX_PENDING_INDEX_BLOBS,
     }))
 }
 
-/// Whether the first files keep every reader busy until the data packer is full. A reader that
-/// finishes its file waits for the files before it and offers no more blobs, and one that gets a
-/// directory has nothing to offer. Small files after them must then supply the trees.
+/// Whether the first files keep every reader busy until the data packer is full, so that the
+/// blobs in it do not depend on which files the readers get next. Small files after them must
+/// then supply the trees.
 fn can_stall(fixture: &Fixture, workers: Parallelism) -> bool {
     /// Less than any stored tree with a file in it, whose content ID does not compress.
     const SMALLEST_TREE: usize = 64;
@@ -871,6 +881,7 @@ mod tests {
             ("pipeline-v1", false),
             ("nested-v1", true),
             ("budget-v1", true),
+            ("long-nested-v1", true),
         ] {
             let bytes = fs::read(fixtures.join(name).with_extension("json"))?;
             let fixture: Fixture = serde_json::from_slice(&bytes)?;

@@ -13,9 +13,10 @@
 //!
 //! [`METADATA_READS`] is not host-derived and is not part of [`Parallelism`].
 //!
-//! Each ordered map has one slot per worker. The slot is reserved before
-//! pulling input and released at ordered yield, including the time an
-//! out-of-order result spends waiting for its predecessors.
+//! An ordered map reserves a place before it pulls an item and frees it at the ordered
+//! yield, including the time an out-of-order result spends waiting for its predecessors.
+//! The compressors have as many places as workers, since a result is a stored blob. The
+//! file readers have many more, since a result holds no content.
 //!
 //! The backup payload equation and shared persistence policy live in [`budget`].
 

@@ -76,7 +76,8 @@ harness default. Data pack targets and limits are 1 MiB. The default
 `pipeline-v1` fixture is flat. The `nested-v1` fixture builds a tree per
 file and uses fixed 4 KiB tree packs. The `budget-v1` fixture has production 128 MiB
 data packs, fixed 1 MiB chunks, three long files side by side in the root and short ones
-in directories of their own. A pack can exceed the target by the
+in directories of their own. The `long-nested-v1` fixture has files of 64 MiB, each in a
+directory of its own. A pack can exceed the target by the
 blob that triggers its save.
 
 | Scenario | Workload |
@@ -654,6 +655,24 @@ slow-head ran in 6.667 s and 6.742 s, with paired medians of -3.17% and
 The 3-reader, 3-compressor split recovered the flat throughput, with
 retained payload 25.7% below the historical pariter peak. It is the chosen
 default on hosts with four or more logical cores.
+
+### Reading on behind a long file
+
+A file reader used to hold its place until its result was yielded in order, so directory
+markers and short files behind a long file kept the other readers idle. Since pipeline
+version 5 the readers leave their results in a window of 1,024 items and 16 MiB and go on.
+Measured on 2026-12-31, on a host with 24 logical cores that other builds shared: scenario
+steady, three iterations in one run for each arm, the two revisions one after the other and
+not interleaved. The values are the fastest and slowest child wall. The reference is `9a972ea`.
+
+| Fixture | Reference (s) | Window (s) | Runs |
+|---|---:|---:|---|
+| `long-nested-v1` | 6.8 to 7.1 | 2.7 to 2.8 | `4883ba01`, `16f8b627` |
+| `nested-v1` | 9.0 to 9.1 | 5.3 to 5.3 | `13a736c1`, `26ca8cd0` |
+| `pipeline-v1` | 5.8 to 5.8 | 5.2 to 5.3 | `3b568f36`, `d0504545` |
+
+The number of items was reasoned, not measured: no fixture has reused files between the
+long ones, which is where it matters.
 
 ## The payload budget against measured peaks
 
