@@ -88,65 +88,12 @@ struct table for verify. (tooling, windows-scripts, repo-verify)
 
 **Rec:** the shared module next. Its functions can now be tested on Linux with `scripts/lint.sh powershell-tests`.
 
-## HYG-050 - VSS diagnostics are strings, unlogged or without their subject
-
-`Created.warnings` is `Vec<String>` assembled at the site (COM security),
-while writer findings and cleanup issues are typed, and the crate also `log::warn!`s directly.
-In `com::wait` the post-Cancel `QueryStatus` is `warn!` though "logged only, never changes the
-outcome", so a timeout produces a warn line with no set or volume id plus the caller's
-report. Cleanup lines carry op and HRESULT but not the set or snapshot ids an operator needs
-for `vssadmin delete shadows`. A successful create, the abort path and a successful explicit
-delete are not logged, so a drop-path teardown cannot be told from none. `Error`'s `Display`
-concatenates kind, attempts, budget, every cleanup issue and every earlier attempt with its
-own issues into one line. A failed `FreeWriterMetadata`/`FreeWriterStatus` is only logged,
-though it leaves requester state. Proposed: a typed `CreateWarning`; `set_id` in
-`CleanupIssue`; failed frees as cleanup issues; a short `Display` and structured rendering by
-the caller. (vss)
-
-The 2026-12-13 design hunt adds, from two scopes. VSS: hodd's `vss.rs` flattens the structured
-results into strings at the boundary: `vss::Created` carries `findings: Vec<String>` and
-`warnings: Vec<String>`, `Failure` carries `message: String` and `findings: Vec<String>`,
-`Finished` carries `ok: bool, messages: Vec<String>`, and `writer_status` stringifies `state`,
-`phase` and `failure`. The `Snapshot` list (volume, shadow id, device, creation time) is logged at
-info in the Windows provider and dropped. `Finished::ok` is a hand-computed conjunction
-(`notify.is_ok() && deleted && cleanup.is_empty()`) the supervisor turns into
-`Cleanup::Warnings`. Anything wanting to act on VSS outcomes (exit codes, status.json fields, an
-event log category per cause, a supervisor retry decision) has to parse English,
-and the fake provider mirrors the strings, so tests assert on text. Proposed: keep the structure to
-the rendering edge (`Created` carries `Vec<Snapshot>` and typed findings; `Finished` carries
-`Completion`-shaped data, notify result, deletion outcome and cleanup issues, with `ok()` a
-method); since the provider trait exists only so the supervisor's mode logic runs on Linux, its
-types can be hodd-vss's portable types directly; render to strings only in `status`/`report`. Reach:
-hodd `vss.rs`, `report.rs`, the supervisor. Binary-reporting: `WriterStatus.state` and `phase`
-are `String` with documented closed sets (`prepare | snapshot | complete`), produced by `vss.rs`
-(which imports `status::WriterStatus`, so status types flow into the VSS layer) and rendered by
-`report::vss_created`; an enum owned by `vss` (or hodd-vss), with `status` embedding it, would put
-the dependency the right way round. (vss, binary-reporting)
-
-The 2026-12-13 verification hunt adds: `FakeSpec` `Mode::Fail` returns the finding
-"writer `Fake Writer` failed-at-freeze at snapshot", a hand copy of `WriterFinding::Failed`'s
-`Display` output. The e2e test only counts findings (`len() == 1`), so drift costs nothing today,
-but the fake mirrors a format instead of producing it. Proposed: build a real
-`hodd_vss::WriterFinding::Failed(...)` and render it with `Failure::from_error`, so the fake
-exercises the real `from_error` mapping, which today only `writer_error_names_the_missing_writer`
-covers. (vss)
-
 ## HYG-044 - Stale-temp cleanup still depends on openat2 and exclusive Windows ancestors
 
 Cleanup now warns when it cannot pin its directories and works through directory descriptors on
 Linux, without `/proc`. It still needs `openat2` and a symlink-free cache path on Linux, and on
 Windows every ancestor opened denying write and delete sharing; other platforms warn and skip.
 The Windows sharing, reparse refusal and deletion paths have not run. (storage)
-
-## HYG-042 - Two stacks still share the walk's nesting markers
-
-Parent now looks nodes up by name, so parent matching no longer depends on source sibling order.
-What remains: `Parent`'s frame stack and the tree archiver's stack still consume the same
-directory markers on opposite sides of the file readers, relying on the ordered map and file
-processing passing both markers through, with separate underflow messages; and hodd-source's
-queued directory handles are bounded by a hodd-repo read-ahead it does not name. One shared frame
-identity, or tree assembly before the readers, would make it one owner; both change the pipeline
-handoff. (pipeline, source)
 
 ## HYG-006 - The pipeline memory budget is unmeasured
 

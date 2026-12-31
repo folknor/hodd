@@ -25,13 +25,6 @@ too and say so. Sibling documents: `bugs.md`, `hygiene.md`, `hygiene-policy.md`,
    inline instead.
 ```
 
-## DEF-010 - Parent tree reads run inside the ordered_map input lock
-
-`Parent::process`, including parent tree reads from the backend, runs inside the
-`ordered_map` input lock, so every parent tree read stalls all file readers. On a slow NAS this
-serialises the start of every directory. The hunter suggests prefetching parent trees in their
-own stage. Not a claim break. (repo-pipeline)
-
 ## DEF-025 - Fixture::walk takes metadata from the manifest, not from stat
 
 `Fixture::walk` takes all directory and file metadata from `fixture.json` instead of `stat`.
@@ -98,20 +91,6 @@ lock, establish that its holder and any write in flight cannot resume. Stopping 
 lock is only an extra defence, since rest-server accepts writes without one, and a refresh also
 replaces the lock file. Listing the index and packs before publishing the snapshot is not enough:
 index batches are saved during the walk, and the client can sleep between the listing and the upload.
-
-## DEF-063 - last_success.time may not be the newest good time
-
-`journal::last_success` takes the last good run that is not known to be gone, in the
-first-appearance order of `Journal::latest`, not the one with the greatest time. A run whose
-`started` line is older but whose commit was reconciled later sorts by its start, so
-`last_success.time` may not be the maximum time among good entries. Harmless while runs are
-serialised by the run lock. (binary-reporting)
-
-## DEF-066 - Event message sizing measures the pretty JSON first
-
-`eventlog::message` measures the pretty JSON first and then the compact JSON. The pretty form
-always loses, so the first check only saves a parse for small statuses; the trimming arithmetic is
-done on the compact form, which is what is sent. Noted as fine by the hunter. (binary-reporting)
 
 ## DEF-071 - Registration's quote and trailing-backslash branches are unexercised
 

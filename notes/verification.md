@@ -24,16 +24,11 @@ describe the same mechanism as an entry in `bugs-defect.md`, `design.md`, `bugs.
    inline instead.
 ```
 
-## VER-226 - No test backs up a real block device
-
-Socket nodes are checked by decoding and restore and a character device against stock restic, on real nodes. Block
-devices have no test with a real node. (swarm work on interop coverage)
-
 ## VER-229 - The metadata of directories above a root is unproven on Windows
 
 The code that reads them there, `pin_top` and `pin_at` in `sys/windows.rs` and the drive lookup in the VSS requester,
-is only partly tested. In `walk_windows.rs` the test with an empty `subst` drive as a root passes in CI. The one with an
-ordinary parent and a parent behind a junction failed in its own setup, which is corrected but has not run since. Not covered by any Windows test: the lookup through a shadow copy, a
+is only partly tested. In `walk_windows.rs` the test with an empty `subst` drive as a root and the one with an ordinary
+parent and a parent behind a junction pass in CI. Not covered by any Windows test: the lookup through a shadow copy, a
 `subst` drive under VSS, a volume with several GUID names, a drive letter moved during discovery (tested with made-up
 lookups on Linux), a parent in a partly present cloud directory, one that denies `FILE_TRAVERSE`, and what stock restic
 restores for the drive's folder. The Windows e2e compares nodes with stock restic only from the root down.
@@ -77,24 +72,11 @@ the whole snapshot set. That `vss = "preferred"` falls back to live reads for a 
 directory. And that a provider cannot dehydrate a file while hodd's handle is open, which `check_file` takes from
 Microsoft's documentation. (swarm work on cloud files)
 
-## VER-215 - The index repair step for wrong chunk lengths has not been run
-
-`docs/maintenance.md` tells the operator to run `restic repair index --read-all-packs` for the backup warning
-about wrong chunk lengths. Nobody has run it against such an index, so that it clears the warning is unproven.
-Tests run `repair index` against a damaged index and against null lengths, not against wrong ones. (swarm work on
-the backup warnings)
-
 ## VER-210 - No test covers the VSS teardown when the handle goes away before handoff
 
 The worker thread in `hodd_vss::win` logs teardown issues itself when the handle goes away before handoff or
 before sending a command. The drop test covers only the second case; the doc comment on `run` says the first is
 untested. (swarm work on VSS mounts)
-
-## VER-211 - Restoring Linux file capabilities is never tested
-
-The interop test compares `security.capability` with a stock restic backup at capture only, because restoring it
-needs privileges. That stock restic restores the capability from a hodd snapshot is unproven. User attributes and
-ACLs are restored in the test. (swarm work on Linux extended attributes)
 
 ## VER-018 - Bench contract tests echo their stubs
 
@@ -189,8 +171,8 @@ shape AGENTS.md warns about. (binary-reporting)
 
 ## VER-080 - The smoke's production guard is endpoint equality, not repository identity
 
-`hodd derive-test-config` (`config::derive_test_config`, `RepoLocation::same_endpoint`) refuses
-a test repository at the production endpoint for every backend type, but a different endpoint
+`hodd derive-test-config` (`config::derive_test_config`, and `Layout::check_apart` for a local
+repository) refuses a test repository at the production endpoint, but a different endpoint
 reaching the same storage (an IP-versus-hostname alias, a proxy, a local directory also served
 over REST) passes. The guarantee that would close it is identity at the write boundary: open
 both repositories read-only and refuse equal repository ids before the smoke backup writes,

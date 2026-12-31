@@ -235,7 +235,7 @@ backup's lifecycle, stop semantics and summary over five or six types. The hunte
 rewrite of the archive core into one scoped pipeline with one owner per concern, not more
 patching.
 
-Shape now. `Archiver::walk` runs a `pipeline::run` scope (source readahead, file readers). Each
+Shape now. `Archiver::walk` runs a `pipeline::run` scope (source readahead, parent-match readahead, file readers). Each
 `Packer::new` does an unscoped `std::thread::spawn` and runs a second `pipeline::run` inside it
 (readahead, early filter, compressors, readahead). Each `RawPacker` spawns an `Actor`, a third
 unscoped thread with its own channel. Stopping uses `Cancel` (backup-wide flag plus cause),
@@ -383,15 +383,12 @@ while in `NewTree` it is the directory itself (the walk in `archiver.rs` convert
 then checks at runtime: a file with `open: None` (an Internal error with `ask_report` in
 `FileArchiver::process`); a non-file with `open: Some`; `ParentResult::Matched(())` for a file
 whose content was not copied (only `Parent` guarantees the pairing); `EndTree` with no open
-tree (`TreeStackEmptyError` in Parent and a second "Tree stack is empty" error in
-TreeArchiver).
+tree (`Unbalanced::NotOpened`, checked in Parent and in TreeArchiver).
 
 Right shape. Concrete per-stage structs (`DirOpen { path, node, baseline }`, `FileEntry { dir,
 node, kind }` where `kind` is `Regular { reader } | Reused { content } | Special`).
 `ReadSourceEntry.open: Option<O>` upstream in `backend` should likewise be an enum keyed by
-node kind. (The hunter's companion point, that Parent's frame stack and TreeArchiver's tree
-stack are two stacks tracking one nesting and should be one frame type, is recorded with the
-nesting-invariant entry in `hygiene.md`.) (repo-pipeline)
+node kind. (repo-pipeline)
 
 ## DES-017 - The path prefix guard sits in hodd-repo
 
@@ -836,31 +833,21 @@ through `apply_status` and once inline for `Phase::Inventory` (a duplicate of `a
 with `NotCollected`). After both phases it calls `warned_instances` to collect GUIDs from the
 warnings and mutates each `WriterStatus.consistency_unverified`; both a public
 `Verdict::warned_instances` and a crate `warned_instances` exist. `WriterStatus` therefore has a
-field that is false when gathered and only becomes meaningful after a later pass. hodd then
-filters `set.writers()` through `phase_is_creation`, although `writers()` only ever holds Prepare
-and Snapshot statuses (inventory yields none, Complete comes back separately), so the filter is a
-no-op. `raw_state` duplicates what `WriterState::Other(i32)` already carries. The fact "this
+field that is false when gathered and only becomes meaningful after a later pass. `raw_state` duplicates what `WriterState::Other(i32)` already carries. The fact "this
 writer's data may be inconsistent" is known inside `decide` and reconstructed by GUID lookup
 outside it, and `decide` and `Verdict` are public API nothing outside the crate calls.
 
 Right shape. `decide` returns annotated statuses (status plus its finding, if any) along with the
 fatal list; `consistency_unverified` is set where the decision is made, or dropped from
 `WriterStatus` and derived by status.json from the finding. Make `decide`/`Verdict`
-crate-private; drop `raw_state`, `phase_is_creation` and the inline Inventory branch. Reach:
-`writer.rs`, `requester.rs`, hodd's `vss.rs`. (vss)
+crate-private; drop `raw_state` and the inline Inventory branch. Reach:
+`writer.rs`, `requester.rs`. (vss)
 
 ## DES-042 - The ShadowMap wire form is unreadable
 
 Every `ShadowMap` component is serialized as a JSON array of `u16`. It is lossless and validated
 on deserialize, but makes the job file and `vss-test` output unreadable. A WTF-8 or
 escaped-string encoding of each component would be equally lossless. (vss)
-
-## DES-044 - Retry bookkeeping rides on every hodd-vss Error
-
-`Error` carries `attempts`, `prior_failures` and `retry_skipped_for_budget` on every error,
-including errors that never went through the retry loop (cleanup errors, worker lost). A
-`CreateError { last: Error, history: RetryHistory }` returned only from `for_paths` would keep
-retry bookkeeping out of the general error type. (vss)
 
 ## DES-045 - The VSS walker contract is specified only in a rustdoc header
 
@@ -1051,27 +1038,23 @@ dependency suggests the validated `Hook` type belongs with hooks. (binary-contro
 
 ## DES-051 - platform.rs is a catch-all, and the process layer reads interrupt state globally
 
-`platform.rs` (about 2100 lines) holds child containment (`ContainedChild`, job objects, process
-groups), the wake primitives, `ProcessWait`, the whole interrupt state machine and console
-handler, DPAPI and private-file ACL code for passwords, the event log writer, privilege
-enabling, the FilesNotToBackup registry read, host paths and the machine host name.
-`interrupt.rs` is a 22-line `pub use` of `platform::interrupt_*`; `password.rs` calls
-`platform::protect`/`unprotect`/`write_private`. Unrelated Windows surfaces share one file and
-one `#![allow(unsafe_code)]`, and the interrupt module documents behaviour it does not contain.
-The process layer depends on interrupt policy: `ContainedChild::supervise_with_output` calls
-`interrupt_requested()` and `terminate_and_reap` clamps to `interrupt_close_deadline()`, so the
-cancellation source is global and implicit, hooks and the worker cannot be supervised under
-different cancellation rules, and this is part of why nothing here can be unit tested.
+`platform.rs` holds child containment (`ContainedChild`, job objects, process groups), the wake
+primitives, `ProcessWait`, DPAPI and private-file ACL code for passwords, the event log writer,
+privilege enabling, the FilesNotToBackup registry read, host paths and the machine host name.
+`password.rs` calls `platform::protect` and `unprotect`. Unrelated Windows surfaces share one
+file and one `#![allow(unsafe_code)]`. The process layer depends on interrupt policy:
+`ContainedChild::supervise` calls `interrupt::requested()`, and it and `terminate_and_reap` cut
+their waits at a console close through `Deadline::live`, so the cancellation source is global and
+implicit, and hooks and the worker cannot be supervised under different cancellation rules.
+The interrupt state machine and console handler themselves are in `interrupt.rs`.
 
 Right shape. Split by subject: `process` (containment, wake, wait; it takes a `&dyn Cancel` or
-close-deadline provider as a parameter), `interrupt` (the real state machine; only the OS
-registration is cfg'd), `password` with its own `os` submodule (DPAPI, ACL'd write), `eventlog`
-with its own writer, and `host` (host name, privileges, FNTB, host paths), each with its own
-narrowly scoped `unsafe` allowance. Also unify the spawn API: `hooks.rs` branches on cfg between
+close-deadline provider as a parameter), `password` with its own `os` submodule (DPAPI, ACL'd
+write), `eventlog` with its own writer, and `host` (host name, privileges, FNTB, host paths),
+each with its own narrowly scoped `unsafe` allowance. Also unify the spawn API: `hooks.rs` branches on cfg between
 `platform::spawn_hook(&cmd, &stdout, &log)` on Windows and `platform::spawn_contained(&mut cmd,
 &reap)` elsewhere, with different signatures, and `spawn_worker` hides the same split
-internally; one `spawn_contained(cmd, stdio)` should cover both. (The interrupt re-export and the
-two supervise functions are also in the platform-code entry in `hygiene.md`.) (binary-control)
+internally; one `spawn_contained(cmd, stdio)` should cover both. (binary-control)
 
 ## DES-052 - Single-value check-config flags beside the JSON document
 
@@ -1159,7 +1142,7 @@ pairs with the repository-location entry in `hygiene.md`. (binary-reporting, bin
 
 ## DES-056 - rest.rs is a repository backend living in the binary, and it reads the binary's global interrupt flag
 
-Shape now. `rest.rs` (about 2000 lines, most of them hardening against hostile replies)
+Shape now. `rest.rs` (most of it hardening against hostile replies)
 implements `hodd_repo::ReadBackend`/`WriteBackend` and uses hodd-repo internals such as
 `check_at_most`, `check_existing`, `FILE_TOO_LARGE` and `RepositoryWarning::RestRetry`, while the
 local backend, the other implementation of the same traits, lives in `hodd_repo::backends`.
@@ -1200,8 +1183,7 @@ Reach: small. (binary-reporting)
   `Default`, or a struct literal with `version` stamped by `write` at serialization time (a
   `#[serde(serialize_with)]` constant), would be cleaner, and the field would no longer exist on
   the in-memory value.
-- `hooks.rs` imports `status::HookStatus` and `vss.rs` imports `status::WriterStatus`.
-  Consider naming the module that owns these shared types `model.rs`.
+- `hooks.rs` imports `status::HookStatus`.
 - `units.rs` holds config value parsers. `parse_duration` is also used by the CLI, where `cli.rs`
   wraps it into `SignedDuration`. `TimeWindow::contains(hour, minute)` takes loose integers; it
   could take a `jiff::civil::Time` and let the type carry the range checks. Minor; the module is

@@ -93,9 +93,9 @@ Open laterals:
   --hotpath` refuses it.
 - hodd#13 (move to straumr) is still open although f9bd555 landed the move. What
   remains may only be the Windows runs under item 5, which is a guess.
-- `brokkr test` always includes ignored tests and limits each to 20 s, so a filter that
-  matches `rest_transfer_speed` (`rest.rs`, a measurement run by hand) fails on the time
-  limit.
+- `brokkr test` always includes ignored tests and limits each to 20 s unless `--timeout` raises
+  the limit, so a filter that matches `rest_transfer_speed` (`rest.rs`, a measurement run by hand)
+  fails on the time limit without it.
 - `crates/hodd-repo/README.md` ("Local storage and cache") ends the Windows limitations
   with "not yet run on Windows", while the module doc of `durable.rs` says native Windows
   CI exercises no-replace publication through the local backend. The sentence may mean

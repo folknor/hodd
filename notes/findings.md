@@ -70,22 +70,6 @@ opened goes top-down and stops at reparse points; the path that succeeds does no
 **Footprint:** `crates/hodd-vss/src/win/volume.rs`.
 **Existing entries:** BUG-057.
 
-## LAT-097 - An older hodd drops newer journal fields when it compacts
-
-**Sources:** swarm work on the run journal (scout). **Evidence:** read in source, not run.
-**When:** now.
-
-The journal reader accepts unknown fields on an entry and compaction rewrites entries from the parsed struct,
-so a rolled-back `hodd.exe` silently loses whatever a newer build added. A build from before the format version
-rule also skips a state it does not know and later drops the line.
-
-Filing note: check first against the module doc of `journal.rs`, which accepts the loss on purpose for optional
-fields and requires a format version for a new state or a changed meaning. Builds older than that rule cannot
-be changed.
-
-**Fix:** none proposed.
-**Footprint:** `src/journal.rs`.
-
 ## LAT-101 - A mount stored under an alias of its volume's name is not crossed
 
 **Sources:** swarm work on VSS mounts (implementer). **Evidence:** read in source and in Microsoft's
@@ -136,16 +120,19 @@ attribute, which was refused at discovery before.
 no backup intent. A warning would not have that cost.
 **Footprint:** `source/sys/windows.rs`, `source/reparse.rs`.
 
-## LAT-115 - The test config guard does not see through links and other aliases
+## LAT-115 - The test config guard's path resolution has not run on Windows
 
-**Sources:** swarm work on the test login and config paths (implementer). **Evidence:** read in source, not run.
-**When:** now. It takes an output path that reaches production's files through a link, junction or other alias.
+**Sources:** swarm work on the test login and config paths (implementer). **Evidence:** the resolution is tested with
+symlinks on Linux; the Windows cases were not run.
+**When:** the next Windows workflow run, for junctions. The rest needs new cases.
 
-`derive-test-config` refuses an output where either config's files are in the way of the other's, but paths are compared
-as text (`state::normalize` is lexical). An alias into production's cache, run directories or state files passes.
+`derive-test-config` compares paths as the filesystem resolves them (`spellings` in `src/state.rs`, on
+`std::fs::canonicalize`). `a_junction_counts_between_configs` covers a junction but has not run yet. No test covers a
+short name, a `subst` or mapped drive, a volume mounted in a folder, a path on a share, or an absent drive, which should
+be refused.
 
-**Fix:** none proposed.
-**Footprint:** `src/state.rs`, `src/config.rs`.
+**Fix:** run the junction test, and add the cases a hosted runner can set up.
+**Footprint:** `src/state.rs`.
 
 ## LAT-122 - hodd records a link count for directories and named pipes, restic does not
 
@@ -163,45 +150,6 @@ changes the tree ids of the next backup once, with no effect on reuse of file co
 
 **Fix:** none decided.
 **Footprint:** `source/source.rs`, `crates/hodd/tests/rest_server.rs`.
-
-## LAT-127 - The pipeline's input lock also covers the source walk
-
-**Sources:** swarm work on index and parent performance (scout). **Evidence:** read in source; the cost was not
-measured.
-**When:** now.
-
-No readahead sits before `ordered_map`, so the walk itself (`src.entries()`, attribute and stream collection,
-`TreeIterator`) runs under its input lock, not only the parent tree reads. A slow source directory stalls workers
-asking for their next file.
-
-**Fix:** none proposed.
-**Footprint:** `repo/archiver.rs`, `repo/pipeline.rs`.
-**Existing entries:** DEF-010 names only the parent tree reads.
-
-## LAT-129 - A backup drops VSS release messages when the release counts as ok
-
-**Sources:** swarm work on VSS diagnostics (scout). **Evidence:** read in source, not run.
-**When:** now. It takes a writer status that cannot be read after BackupComplete.
-
-`release_vss` in the supervisor records `Finished.messages` only if `!f.ok`. `finished()` adds "after BackupComplete:
-writer status unavailable" while leaving `ok` true, so a backup loses that message. `image` logs all messages.
-
-**Fix:** none proposed.
-**Footprint:** `src/supervisor.rs` (`release_vss`), `src/vss.rs`.
-**Existing entries:** HYG-050.
-
-## LAT-130 - The COM security warning is lost when snapshot creation fails
-
-**Sources:** swarm work on VSS diagnostics (scout). **Evidence:** read in source, not run.
-**When:** now. It takes COM security already set by the process and a failed create.
-
-The VSS worker collects "writer callbacks may fail with access-denied events" into `warnings`, which
-`requester::create` attaches only to a successful result. On a failed create, the case it would explain, it is neither
-returned nor logged.
-
-**Fix:** none proposed.
-**Footprint:** `crates/hodd-vss/src/win/worker.rs`, `crates/hodd-vss/src/win/requester.rs`.
-**Existing entries:** HYG-050.
 
 ## LAT-135 - What a given-up repository step does afterwards is not in status
 
@@ -231,6 +179,20 @@ Filing note: `brokkr.toml` bans `warn!` in the archiver, so a report has to go t
 **Fix:** none proposed.
 **Footprint:** `repo/archiver.rs`, `repo/diagnostics.rs`, `src/worker.rs`.
 **Existing entries:** HYG-210.
+
+## LAT-143 - Unresolved runs are never closed where every later commit ends in a console close
+
+**Sources:** swarm work on journal upkeep (implementer). **Evidence:** read in source, not run.
+**When:** now. It takes a run that the listing cannot settle (an incomplete listing, or only copies that restic
+rewrote) and a console close in every later run that commits.
+
+`Run::close_undecided` closes such runs once a newer backup has committed. It runs just before the status and returns at
+once in a closing console, leaving the rest to the next run, which ends the same way on such a host. `unresolved_runs`
+in the status then never empties. Nothing is lost.
+
+**Fix:** a run could close them at its start if the journal already holds a newer committed run of its own.
+**Footprint:** `src/supervisor.rs`.
+**Existing entries:** DES-050.
 
 # Part 2: waits on, or resolved by, new work
 
@@ -504,9 +466,12 @@ checked.
 
 After a backup, `check_artifacts` confirms that each file a hook promised, such as an SQL backup, is in
 the snapshot as a regular file of the declared size. It does not read the content, so a damaged stored
-copy passes.
+copy passes. The look-up starts from the snapshot in memory, and the local cache can serve the index contents
+and the trees, so it can also pass if the store has lost a tree pack.
 
-**Fix:** read the content through the new reader and check it.
+**Fix:** read the content through the new reader and check it. To show that the server can return the file,
+the published snapshot, the index, the trees and every blob of the file, reused ones included, have to come
+from the store and not from the cache.
 **Footprint:** `src/worker.rs`, `repo/repository.rs`; the content reader (new).
 
 ## LAT-063 - restic and rustic have repair and copy bugs that hodd must not repeat

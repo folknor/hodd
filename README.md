@@ -148,7 +148,8 @@ checks, the next run judges the snapshot by these counts. A snapshot from an old
 counts and is recorded as `partial`.
 
 Hodd confirms that each listed file is in the snapshot as a regular file with the listed path
-and size. It does not check that the file is the right one, so a hook that lists yesterday's
+and size. It does not read the file back from the server. It does not check that the file is
+the right one either, so a hook that lists yesterday's
 dump gets a `complete` backup. A manifest hook of your own must therefore:
 
 - Write each dump to a new file with `HODD_RUN_ID` in its name, check that the dump command
@@ -427,7 +428,8 @@ precautions:
   file's list, ACLs included. Hodd lists the privileged ones last, so only those are lost,
   but in snapshots from other versions or tools they can come first. Pass
   `--exclude-xattr 'security.*'` and, if needed, `--exclude-xattr 'trusted.*'` to keep the
-  others, or restore as root to get all of them.
+  others, or restore as root to get all of them. Root in a container can lack the rights
+  for that, so check the restored files there.
 - A warning that names `hodd.extended_attributes` means that restic cannot
   restore some extended attributes as they were: a name is not UTF-8, a Windows
   attribute has flags, or hodd could not read them all. The backup's run log
@@ -677,7 +679,11 @@ swaps in the test repository, a fresh state directory and the test password, and
 hooks, the maintenance window and the event log. It refuses a test URL that names the
 production endpoint. Another name for the same server is not caught, so the test
 repository must be a dedicated one. It also refuses an output where the two configs'
-files would be in each other's way, such as in production's cache or run directories.
+files would be in each other's way, such as in production's cache or run directories, also
+through links, junctions or short names that exist at that time. For that it resolves the
+state, status, password and config paths and local repositories of both configs, so the drives
+they are on must be present and the account must be able to look them up. A local directory and
+a share exporting it are not recognized as the same place.
 If the test server needs an HTTP login, pass `-TestHttpUser` and `-TestHttpPasswordFile`,
 a file with the password on a single line. The script and `derive-test-config` refuse a
 login in the test URL, which process listings would show. The production login and any
