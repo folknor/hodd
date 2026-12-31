@@ -434,13 +434,15 @@ fn derive_test_config(
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("reading config {}", path.display()))?;
     let derived = crate::config::derive_test_config(&text, path, output, profile)?;
-    let dir = std::path::absolute(output)?
+    // The same place as the output as written, which the derivation checked. Creating that
+    // one could make directories the path only passes through, `cache/x` in `cache/x/../..`.
+    let output = &crate::state::normalize(&std::path::absolute(output)?);
+    let dir = output
         .parent()
-        .context("test config path has no parent directory")?
-        .to_path_buf();
-    crate::platform::create_private_dir_all(&dir)
+        .context("test config path has no parent directory")?;
+    crate::platform::create_private_dir_all(dir)
         .with_context(|| format!("creating {}", dir.display()))?;
-    if std::fs::read_dir(&dir)?.next().is_some() {
+    if std::fs::read_dir(dir)?.next().is_some() {
         bail!(
             "{} is not empty; derive a test config into a fresh directory",
             dir.display()
@@ -585,6 +587,49 @@ mod tests {
         derive_test_config(&config, &output, &profile)?;
         let mode = std::fs::metadata(&output)?.permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+        Ok(())
+    }
+
+    #[test]
+    fn a_test_config_is_not_derived_through_an_alias() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let (dir, config, _) = status_command_fixture()?;
+        let at = |p: &str| dir.path().join(p);
+        std::fs::create_dir_all(at("other/deep"))?;
+        std::fs::create_dir(at("repo"))?;
+        symlink(at("state"), at("alias"))?;
+        symlink(at("other/deep"), at("link"))?;
+        symlink(at("repo"), at("repo-alias"))?;
+        let derive = |output: &str, repository: &str| {
+            let profile = crate::config::TestProfile {
+                repository_url: format!("local:{}", at(repository).display()),
+                http_user: None,
+                paths: Vec::new(),
+                extra_excludes: Vec::new(),
+                vss: None,
+            };
+            derive_test_config(&config, &at(output), &profile)
+        };
+        assert!(derive("alias/cache/t.toml", "test-repo").is_err());
+        assert!(!at("state/cache").exists());
+        assert!(derive("smoke/t.toml", "repo-alias").is_err());
+        assert!(derive("smoke/t.toml", "repo-alias/nested").is_err());
+        // As written this is `other/x`, normalized `x`.
+        assert!(derive("link/../x/t.toml", "test-repo").is_err());
+        assert!(!at("x").exists() && !at("other/x").exists() && !at("smoke").exists());
+
+        for output in ["fresh/..", "fresh/t.toml/", "fresh/t.toml/."] {
+            assert!(derive(output, "test-repo").is_err(), "{output}");
+            assert!(!at("fresh").exists(), "{output}");
+        }
+
+        // Nothing is created where the path only passes through.
+        derive("state/cache/probe/../../smoke/t.toml", "test-repo")?;
+        assert!(at("state/smoke/t.toml").exists() && !at("state/cache").exists());
+        derive("other/../smoke/t.toml", "test-repo")?;
+        assert!(at("smoke/t.toml").exists());
+        derive("link/t.toml", "test-repo")?;
+        assert!(at("other/deep/t.toml").exists());
         Ok(())
     }
 

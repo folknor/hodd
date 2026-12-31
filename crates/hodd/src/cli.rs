@@ -108,7 +108,9 @@ pub enum Command {
         #[command(flatten)]
         config: ConfigArg,
         /// Where to write the test config. Its directory must be empty or absent; it
-        /// becomes the test's state directory and holds the test password files.
+        /// becomes the test's state directory and holds the test password files. Refused
+        /// where the two configs' files would be in each other's way, also through links
+        /// that exist now, or where a path cannot be resolved, as on an absent drive.
         #[arg(long)]
         output: PathBuf,
         /// The test repository. Refused if it is the production repository's endpoint or

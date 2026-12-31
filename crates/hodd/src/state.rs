@@ -15,9 +15,11 @@
 //! names one spelling of the directory. Commands that take no lock (`status`,
 //! `snapshots`, `check-config`) use the configured spelling.
 
+use std::ffi::OsStr;
+use std::io;
 use std::path::{Component, Path, PathBuf, Prefix};
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 
 /// Names beginning with this (compared case-insensitively) are hodd's own in every
 /// directory it writes a status, journal or password file into: the run lock
@@ -185,16 +187,130 @@ fn key(path: &Path) -> Vec<String> {
     out
 }
 
-/// Whether `a` is `b` or an ancestor of it.
-fn at_or_above(a: &[String], b: &[String]) -> bool {
-    b.starts_with(a)
+/// The spellings of `path` the filesystem gives now, the fully resolved one last. The
+/// earlier ones each stop before an entry that leads elsewhere or is spelled otherwise on
+/// disk (a link, a junction, a short name, another case): the resolved directory, that
+/// entry, and the rest of the path as written. They keep an entry visible that the final
+/// spelling no longer shows. A chain of links is followed in one step, so an entry named
+/// only inside a link's target is not among them.
+///
+/// Names that do not exist yet are appended as written. Anything that leaves the answer
+/// open is an error: a link to nothing, a directory that may not be searched, a drive or
+/// share that is not there.
+fn spellings(path: &Path) -> Result<Vec<PathBuf>> {
+    let absent = |e: &io::Error| {
+        matches!(
+            e.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        )
+    };
+    let absolute =
+        std::path::absolute(path).with_context(|| format!("resolving {}", path.display()))?;
+    let mut out = Vec::new();
+    // The existing part, as written and as resolved. Lookups use the written one: on
+    // Windows the resolved one is verbatim, which opens names by other rules.
+    let (mut written, mut resolved) = (PathBuf::new(), PathBuf::new());
+    let mut missing: Vec<&OsStr> = Vec::new();
+    let mut rest = absolute.components();
+    while let Some(component) = rest.next() {
+        match component {
+            Component::Prefix(_) => written.push(component),
+            Component::CurDir => {}
+            Component::ParentDir if missing.pop().is_some() => {}
+            Component::Normal(name) if !missing.is_empty() => missing.push(name),
+            Component::RootDir | Component::ParentDir | Component::Normal(_) => {
+                written.push(component);
+                match std::fs::canonicalize(&written) {
+                    Ok(found) => {
+                        if let Component::Normal(name) = component {
+                            let entry = resolved.join(name);
+                            if entry != found {
+                                out.push(entry.join(rest.as_path()));
+                            }
+                        }
+                        resolved = found;
+                    }
+                    Err(e) => {
+                        let Component::Normal(name) = component else {
+                            return Err(e).with_context(|| {
+                                format!("cannot tell where {} leads", written.display())
+                            });
+                        };
+                        // A link to nothing is there, and what it names may appear later.
+                        let nothing_there = absent(&e)
+                            && std::fs::symlink_metadata(&written)
+                                .is_err_and(|entry| absent(&entry));
+                        if !nothing_there {
+                            return Err(e).with_context(|| {
+                                format!("cannot tell where {} leads", written.display())
+                            });
+                        }
+                        written.pop();
+                        missing.push(name);
+                    }
+                }
+            }
+        }
+    }
+    resolved.extend(missing);
+    out.push(resolved);
+    Ok(out)
+}
+
+/// Whether two paths lead to the same place, existing or not.
+pub fn same_place(a: &Path, b: &Path) -> Result<bool> {
+    Ok(spellings(a)?.last() == spellings(b)?.last())
+}
+
+/// A path and the [`key`]s it is compared by.
+struct Place {
+    path: PathBuf,
+    /// The path as text, then, only in a [`Layout::resolved`], its [`spellings`].
+    keys: Vec<Vec<String>>,
+}
+
+impl Place {
+    fn new(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            keys: vec![key(path)],
+        }
+    }
+
+    fn resolved(&self) -> Result<Self> {
+        let mut place = Self::new(&self.path);
+        place
+            .keys
+            .extend(spellings(&self.path)?.iter().map(|s| key(s)));
+        Ok(place)
+    }
+
+    fn is_same(&self, other: &Self) -> bool {
+        self.keys.iter().any(|a| other.keys.contains(a))
+    }
+
+    /// Whether this is `other` or an ancestor of it.
+    fn at_or_above(&self, other: &Self) -> bool {
+        self.keys
+            .iter()
+            .any(|a| other.keys.iter().any(|b| b.starts_with(a)))
+    }
+
+    /// Whether `other` is, or passes through, an entry of this directory whose name is
+    /// reserved.
+    fn reserves(&self, other: &Self) -> bool {
+        self.keys.iter().any(|dir| {
+            other.keys.iter().any(|k| {
+                k.starts_with(dir) && k.get(dir.len()).is_some_and(|c| reserved_component(c))
+            })
+        })
+    }
 }
 
 /// A path a config names or implies.
 struct Slot {
     what: &'static str,
-    path: PathBuf,
-    key: Vec<String>,
+    place: Place,
     /// Nothing else may be at or below it.
     leaf: bool,
     /// Named by the config, not derived from its state directory.
@@ -205,20 +321,31 @@ impl Slot {
     fn new(what: &'static str, path: &Path, leaf: bool, configured: bool) -> Self {
         Self {
             what,
-            path: path.to_path_buf(),
-            key: key(path),
+            place: Place::new(path),
             leaf,
             configured,
         }
     }
 
+    fn resolved(&self) -> Result<Self> {
+        Ok(Self {
+            what: self.what,
+            place: self
+                .place
+                .resolved()
+                .with_context(|| format!("{} {}", self.what, self.place.path.display()))?,
+            leaf: self.leaf,
+            configured: self.configured,
+        })
+    }
+
     /// How the two slots conflict, with the one inside the other first.
     fn clash<'a>(&'a self, other: &'a Self) -> Option<(&'a Self, &'static str, &'a Self)> {
-        if self.key == other.key {
+        if self.place.is_same(&other.place) {
             Some((self, "is the same path as", other))
-        } else if self.leaf && at_or_above(&self.key, &other.key) {
+        } else if self.leaf && self.place.at_or_above(&other.place) {
             Some((other, "is inside", self))
-        } else if other.leaf && at_or_above(&other.key, &self.key) {
+        } else if other.leaf && other.place.at_or_above(&self.place) {
             Some((self, "is inside", other))
         } else {
             None
@@ -234,15 +361,16 @@ impl Slot {
 /// leaf. The state directory and the status and password files' directories also reserve
 /// their [`RESERVED_PREFIX`] entries, so no configured path may pass through or be one.
 ///
-/// The comparison is lexical and refuses only: components compare lower-cased (Unicode),
-/// which over-refuses on a case-sensitive filesystem and is not NTFS's per-volume upcase
-/// table. Aliases (8.3 names, links, junctions, another spelling of a share) are not
-/// resolved; they are the administrator's to provision. Two configs are compared with each
-/// other only by [`Self::check_apart`], when one is derived from the other.
+/// The comparison refuses only: components compare lower-cased (Unicode), which
+/// over-refuses on a case-sensitive filesystem and is not NTFS's per-volume upcase table.
+/// [`Self::check`], which every config load runs, is lexical and reads nothing from disk:
+/// aliases (8.3 names, links, junctions, another spelling of a share) within one config are
+/// the administrator's to provision. Two configs are compared with each other only by
+/// [`Self::check_apart`], when one is derived from the other, and that does resolve them.
 pub struct Layout {
     slots: Vec<Slot>,
     /// The directories whose [`RESERVED_PREFIX`] entries are hodd's.
-    reserving: Vec<PathBuf>,
+    reserving: Vec<Place>,
     /// A local repository. [`Self::check`] leaves it out: configs with paths of their own
     /// inside their own repository have always loaded.
     repository: Option<Slot>,
@@ -282,11 +410,7 @@ impl Layout {
         ];
         Self {
             slots,
-            reserving: reserving
-                .into_iter()
-                .flatten()
-                .map(Path::to_path_buf)
-                .collect(),
+            reserving: reserving.into_iter().flatten().map(Place::new).collect(),
             repository: None,
         }
     }
@@ -294,6 +418,23 @@ impl Layout {
     pub fn with_local_repository(mut self, path: &Path) -> Self {
         self.repository = Some(Slot::new("the local repository", path, true, true));
         self
+    }
+
+    /// The same layout with every path also compared by its [`spellings`] on disk.
+    fn resolved(&self) -> Result<Self> {
+        Ok(Self {
+            slots: self
+                .slots
+                .iter()
+                .map(Slot::resolved)
+                .collect::<Result<_>>()?,
+            reserving: self
+                .reserving
+                .iter()
+                .map(Place::resolved)
+                .collect::<Result<_>>()?,
+            repository: self.repository.as_ref().map(Slot::resolved).transpose()?,
+        })
     }
 
     /// Refuses a config whose own paths conflict.
@@ -306,9 +447,9 @@ impl Layout {
                     bail!(
                         "{} {} {how} {} {}",
                         x.what,
-                        x.path.display(),
+                        x.place.path.display(),
                         y.what,
-                        y.path.display()
+                        y.place.path.display()
                     );
                 }
             }
@@ -317,7 +458,7 @@ impl Layout {
             bail!(
                 "{} {}: names beginning with `{RESERVED_PREFIX}` in {} are reserved for hodd's locks and temporaries",
                 slot.what,
-                slot.path.display(),
+                slot.place.path.display(),
                 dir.display()
             );
         }
@@ -327,8 +468,17 @@ impl Layout {
     /// Refuses a test config whose paths conflict with those of the production config it is
     /// derived from, whichever of the two is in the way. The test may still have a directory
     /// of its own inside production's state directory, which is shared.
+    ///
+    /// Paths are compared as text and as the filesystem resolves them now, so a path that
+    /// reaches the other config's files through a link, a junction or a short name is
+    /// refused, and so is one that cannot be resolved. The text still counts: it names what
+    /// a link that is removed later would uncover. Not seen are aliases made after the
+    /// check, and storage reached under names the filesystem does not resolve to one path: a
+    /// local directory and a share exporting it, two overlapping shares, a bind mount.
     pub fn check_apart(&self, production: &Self) -> Result<()> {
-        for a in self.slots.iter().chain(&self.repository) {
+        let test = &self.resolved().context("the test config")?;
+        let production = &production.resolved().context("the production config")?;
+        for a in test.slots.iter().chain(&test.repository) {
             for b in production.slots.iter().chain(&production.repository) {
                 if let Some((x, how, y)) = a.clash(b) {
                     let (of_x, of_y) = if std::ptr::eq(x, a) {
@@ -339,21 +489,21 @@ impl Layout {
                     bail!(
                         "{} {} of the {of_x} config {how} {} {} of the {of_y} config",
                         x.what,
-                        x.path.display(),
+                        x.place.path.display(),
                         y.what,
-                        y.path.display()
+                        y.place.path.display()
                     );
                 }
             }
         }
-        for (config, other, owner) in [(self, production, "production"), (production, self, "test")]
+        for (config, other, owner) in [(test, production, "production"), (production, test, "test")]
         {
             let slots = config.slots.iter().chain(&config.repository);
             if let Some((slot, dir)) = other.reserves(slots) {
                 bail!(
                     "{} {}: names beginning with `{RESERVED_PREFIX}` in {} are reserved for the {owner} config's locks and temporaries",
                     slot.what,
-                    slot.path.display(),
+                    slot.place.path.display(),
                     dir.display()
                 );
             }
@@ -368,11 +518,8 @@ impl Layout {
         slots: impl Iterator<Item = &'a Slot>,
     ) -> Option<(&'a Slot, &'a Path)> {
         slots.filter(|s| s.configured).find_map(|s| {
-            let dir = self.reserving.iter().find(|dir| {
-                let kd = key(dir);
-                s.key.starts_with(&kd) && s.key.get(kd.len()).is_some_and(|c| reserved_component(c))
-            })?;
-            Some((s, dir.as_path()))
+            let dir = self.reserving.iter().find(|dir| dir.reserves(&s.place))?;
+            Some((s, dir.path.as_path()))
         })
     }
 }
@@ -487,6 +634,149 @@ mod tests {
             assert!(test.check().is_ok(), "{dir} {repository}");
             assert!(test.check_apart(&production).is_err(), "{dir} {repository}");
         }
+    }
+
+    /// A layout in `dir`, with its state directory in `state` below it.
+    #[cfg(unix)]
+    fn layout_in(dir: &Path) -> Layout {
+        Layout::new(
+            &StateDir::new(dir.join("state")),
+            &dir.join("status.json"),
+            &dir.join("password"),
+            None,
+            &dir.join("hodd.toml"),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aliases_count_between_configs() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let fixture = hodd_test_fixture::TestDir::new()?;
+        let at = |p: &str| fixture.path().join(p);
+        for dir in ["prod/state/cache", "elsewhere/cache", "scratch", "own"] {
+            std::fs::create_dir_all(at(dir))?;
+        }
+        symlink(at("prod"), at("alias"))?;
+        symlink(at("prod/state/cache"), at("to-cache"))?;
+        symlink(at("own"), at("to-own"))?;
+        // Entries of production's that lead out of its directories again.
+        symlink(at("scratch"), at("prod/.hodd-ops"))?;
+        symlink(at("scratch"), at("prod/state/cache/escape"))?;
+        let production = layout_in(&at("prod"));
+
+        for dir in [
+            "alias",
+            "to-cache",
+            "to-cache/x",
+            // None of these exists yet.
+            "alias/state/runs/x",
+            "alias/state/runs.jsonl/x",
+            "alias/state/.hodd-journal.x",
+            "alias/.hodd-new",
+            // The resolved path is clear of production, the entry it passes is not.
+            "alias/.hodd-ops/x",
+            "alias/state/cache/escape/x",
+        ] {
+            let test = layout_in(&at(dir));
+            assert!(test.check().is_ok(), "{dir}");
+            let Err(error) = test.check_apart(&production) else {
+                panic!("{dir} is in production's way");
+            };
+            let error = format!("{error:#}");
+            assert!(
+                error.contains("of the production config")
+                    || error.contains("reserved for the production config"),
+                "{dir}: {error}"
+            );
+            assert!(production.check_apart(&test).is_err(), "{dir}");
+        }
+        for dir in ["to-own", "to-own/new", "scratch/x", "alias/own-dir"] {
+            layout_in(&at(dir)).check_apart(&production)?;
+        }
+
+        // Production's own directory is the link.
+        std::fs::create_dir_all(at("prod2/state"))?;
+        symlink(at("elsewhere/cache"), at("prod2/state/cache"))?;
+        let production = layout_in(&at("prod2"));
+        for dir in ["elsewhere/cache/x", "prod2/state/cache/x"] {
+            assert!(
+                layout_in(&at(dir)).check_apart(&production).is_err(),
+                "{dir}"
+            );
+        }
+        let test = layout_in(&at("own")).with_local_repository(&at("elsewhere"));
+        assert!(test.check_apart(&production).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_cannot_be_resolved_is_refused_between_configs() -> Result<()> {
+        let fixture = hodd_test_fixture::TestDir::new()?;
+        let gone = fixture.path().join("gone");
+        std::os::unix::fs::symlink(fixture.path().join("nothing"), &gone)?;
+        let (own, dangling) = (
+            layout_in(&fixture.path().join("own")),
+            layout_in(&gone.join("x")),
+        );
+        for (test, production) in [(&own, &dangling), (&dangling, &own)] {
+            let Err(error) = test.check_apart(production) else {
+                panic!("accepted a link to nothing");
+            };
+            let error = format!("{error:#}");
+            assert!(error.contains(&gone.display().to_string()), "{error}");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dots_resolve_as_the_filesystem_follows_them() -> Result<()> {
+        let fixture = hodd_test_fixture::TestDir::new()?;
+        let at = |p: &str| fixture.path().join(p);
+        std::fs::create_dir_all(at("a/b"))?;
+        std::fs::create_dir(at("c"))?;
+        std::os::unix::fs::symlink(at("a/b"), at("c/link"))?;
+        assert!(same_place(&at("c/link/../x"), &at("a/x"))?);
+        assert!(!same_place(&at("c/link/../x"), &at("c/x"))?);
+        assert!(same_place(&at("new/../c/./x"), &at("c/x"))?);
+        assert!(same_place(&at("new/sub/../../a/b"), &at("c/link"))?);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_counts_between_configs() -> Result<()> {
+        let fixture = hodd_test_fixture::TestDir::new()?;
+        let at = |p: &str| fixture.path().join(p);
+        std::fs::create_dir_all(at(r"Target\state\cache"))?;
+        let status = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/j", "Junction", "Target"])
+            .current_dir(fixture.path())
+            .status()?;
+        anyhow::ensure!(status.success(), "mklink failed: {status}");
+        let layout = |dir: &str| {
+            let dir = at(dir);
+            Layout::new(
+                &StateDir::new(dir.join("state")),
+                &dir.join("status.json"),
+                &dir.join("password"),
+                None,
+                &dir.join("hodd.toml"),
+            )
+        };
+        let production = layout("Target");
+        for dir in [
+            "Junction",
+            r"Junction\state\cache\x",
+            r"Junction\state\runs\x",
+            r"Junction\.hodd-x",
+        ] {
+            assert!(layout(dir).check_apart(&production).is_err(), "{dir}");
+        }
+        layout(r"Junction\own").check_apart(&production)?;
+        layout("Own").check_apart(&production)
     }
 
     #[cfg(windows)]

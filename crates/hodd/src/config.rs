@@ -1054,20 +1054,31 @@ pub struct TestProfile {
 /// maintenance window and the event log entry. The result is parsed again as the config
 /// at `output`, so a key this release no longer accepts fails here.
 ///
-/// The repository guard is endpoint equality: the same REST scheme, host, port and path
-/// as configuration resolves them, or the same local directory. A different endpoint
-/// that reaches the same storage (a DNS alias, a proxy, a local directory also served
-/// over REST) is not detected; a dedicated test repository remains the caller's
-/// precondition.
+/// The guard for a REST repository is endpoint equality: the same scheme, host, effective
+/// port and path, with the trailing slash the backend adds (userinfo, query and fragment
+/// ignored, nothing decoded). A different endpoint that reaches the same storage (a DNS
+/// alias, a proxy, a local directory also served over REST) is not detected; a dedicated
+/// test repository remains the caller's precondition.
 ///
-/// The path guard is [`Layout::check_apart`]: neither config's files may be in the way of
-/// the other's, as a test config in production's cache or run directories would be.
+/// The guard for paths, a local repository's among them, is [`Layout::check_apart`]:
+/// neither config's files may be in the way of the other's, as a test config in
+/// production's cache or run directories would be, also through the links there are now. The
+/// existing part of each of those paths therefore has to resolve: production's drives must
+/// be there, and the caller must be able to look up its files.
 pub fn derive_test_config(
     text: &str,
     source: &Path,
     output: &Path,
     profile: &TestProfile,
 ) -> Result<String> {
+    // `Path` drops a trailing separator or `.`, with which the name is a directory's.
+    let written = output.as_os_str().as_encoded_bytes();
+    if !output
+        .file_name()
+        .is_some_and(|name| written.ends_with(name.as_encoded_bytes()))
+    {
+        bail!("{} does not name a file", output.display());
+    }
     let source = absolute_config_path(source)?;
     let output = absolute_config_path(output)?;
     let mut raw = read_raw(text, &source)?;
@@ -1124,12 +1135,20 @@ pub fn derive_test_config(
     {
         bail!("the derived test config does not have the test profile's shape");
     }
-    if derived
-        .repository
-        .target
-        .same_endpoint(&production.repository.target)
+    if let (RepoTarget::Rest(test), RepoTarget::Rest(production)) =
+        (&derived.repository.target, &production.repository.target)
+        && test.base() == production.base()
     {
         bail!("the test repository is the production repository's endpoint");
+    }
+    // The test config is written in its state directory, which is lexically normalized.
+    // After a link, `..` in the output names another directory, and a later command given
+    // the output as its config would read what is there.
+    if !state::same_place(output_dir, derived.state.path())? {
+        bail!(
+            "{}: `..` after a link names another directory than it reads; write the output without it",
+            output.display()
+        );
     }
     // Production's files may not exist yet, so an empty output directory proves nothing.
     derived.layout().check_apart(&production.layout())?;
