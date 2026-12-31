@@ -1583,6 +1583,11 @@ fn vss_modes_and_release() -> Result<()> {
         1,
         "{s}"
     );
+    let recorded = s["warnings"].to_string();
+    assert!(
+        recorded.contains("COM security already fixed") && recorded.contains("AbortBackup failed"),
+        "what a failed create reports besides its cause: {s}"
+    );
     e.write_config("preferred", "")?;
     let (code, err) = e.hodd_env(&["backup"], &fail)?;
     assert_eq!(code, 0, "{err}");
@@ -1606,6 +1611,54 @@ fn vss_modes_and_release() -> Result<()> {
     assert_eq!(e.hodd_env(&["backup"], &ok)?.0, 0);
     assert_eq!(e.status()?["vss"], "off");
     assert!(e.vss_log().is_empty());
+    Ok(())
+}
+
+/// Writers whose status cannot be read after `BackupComplete` cost a warning. The release
+/// itself is clean.
+#[cfg(all(not(windows), feature = "test-seams"))]
+#[test]
+fn a_clean_vss_release_still_reports_an_unavailable_writer_status() -> Result<()> {
+    let e = Env::initialized()?;
+    e.write_config("required", "")?;
+    let mode = [("HODD_FAKE_VSS", Path::new("status-unavailable"))];
+    let (code, err) = e.hodd_env(&["backup"], &mode)?;
+    assert_eq!(code, 0, "{err}");
+    let s = e.status()?;
+    assert_eq!(s["vss_release"], "completed", "{s}");
+    assert_eq!(s["cleanup"], "ok", "{s}");
+    assert!(
+        s["warnings"]
+            .to_string()
+            .contains("after BackupComplete: writer status unavailable"),
+        "{s}"
+    );
+    Ok(())
+}
+
+/// A release whose outcome is lost claims neither an abort nor a completion.
+#[cfg(all(not(windows), feature = "test-seams"))]
+#[test]
+fn a_lost_vss_release_is_unfinished() -> Result<()> {
+    let e = Env::initialized()?;
+    e.write_config("required", "")?;
+    let mode = [("HODD_FAKE_VSS", Path::new("lost"))];
+    for (args, op) in [
+        (&["backup"][..], "complete"),
+        (&["backup", "--dry-run"], "abort"),
+    ] {
+        let (code, err) = e.hodd_env(args, &mode)?;
+        assert_eq!(code, 0, "{err}");
+        let s = e.status()?;
+        assert_eq!(s["vss_release"], "unfinished", "{s}");
+        assert_eq!(s["cleanup"], "vss-unfinished", "{s}");
+        assert!(
+            s["warnings"]
+                .to_string()
+                .contains(&format!("{op}: the VSS worker thread exited")),
+            "{s}"
+        );
+    }
     Ok(())
 }
 

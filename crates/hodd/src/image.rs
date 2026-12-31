@@ -140,9 +140,12 @@ pub fn run(args: &Args, seams: &crate::worker::seams::VssSeams) -> Result<Exit> 
     let result = match vss::system(seams).create(&roots, &opts) {
         Ok(set) => export(set, |shadow| invoke(&pwsh, args, Some(shadow))),
         Err(failure) => {
-            log::error!("VSS: {}", failure.message);
-            for finding in failure.findings {
+            log::error!("VSS: {failure}");
+            for finding in failure.findings() {
                 log::error!("{finding}");
+            }
+            for detail in failure.details() {
+                log::error!("{detail}");
             }
             Ok(Exit::VssFailed)
         }
@@ -177,10 +180,11 @@ pub(crate) fn export(
     for finding in &set.created().findings {
         log::warn!("{finding}");
     }
-    for warning in &set.created().warnings {
-        log::warn!("{warning}");
+    let label = set.created().label();
+    for warning in set.created().details() {
+        log::warn!("{label}: {warning}");
     }
-    let result = device(&set.created().resolver).and_then(|shadow| {
+    let result = device(&set.resolver()).and_then(|shadow| {
         ensure!(!crate::interrupt::requested(), "interrupted before capture");
         capture(&shadow)
     });
@@ -191,14 +195,14 @@ pub(crate) fn export(
         Finish::Abort
     };
     let clean = match vss::release(set, finish, Deadline::at(by, crate::deadline::Cutoff::Own)) {
-        Release::Aborted(f) | Release::Completed(f) => {
-            for message in f.messages {
-                log::warn!("{message}");
+        Release::Finished(f) => {
+            for message in f.messages() {
+                log::warn!("{label}: {message}");
             }
-            f.ok
+            f.ok()
         }
         Release::Unfinished { .. } => {
-            log::error!("VSS release timed out");
+            log::error!("{label}: release timed out");
             false
         }
     };

@@ -5,10 +5,10 @@ use std::time::Instant;
 
 use super::com::{Budget, ComGuard};
 use super::requester;
-use super::{Ready, Reply};
-use crate::error::{CleanupIssue, Error, ErrorKind};
+use crate::error::{CleanupIssue, CreateError, Error, ErrorKind};
 use crate::path::ParsedPath;
-use crate::types::{Completion, SnapshotOptions};
+use crate::reply::Reply;
+use crate::types::{Completion, Created, SnapshotOptions};
 use windows_sys::Win32::System::SystemInformation::{
     IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_UNKNOWN,
 };
@@ -21,7 +21,7 @@ pub(super) enum Command {
         reply: Reply<Completion>,
     },
     Abort {
-        reply: Reply<Result<(), Error>>,
+        reply: Reply<Vec<CleanupIssue>>,
     },
 }
 
@@ -62,85 +62,58 @@ fn is_native_requester(
     process_machine == IMAGE_FILE_MACHINE_UNKNOWN && target_machine == Some(native_machine)
 }
 
-fn abort_result(issues: Vec<CleanupIssue>) -> Result<(), Error> {
-    if issues.is_empty() {
-        Ok(())
-    } else {
-        let mut e = Error::new(ErrorKind::CleanupFailed);
-        e.cleanup = issues;
-        Err(e)
-    }
-}
-
-/// Thread body. The detached worker returns outcomes through replies. When the
-/// handle goes away before handoff or before sending a command, the worker logs
-/// teardown issues directly. No test covers the teardown before handoff.
+/// Thread body. The detached worker returns outcomes through replies, and a reply nobody
+/// takes logs itself. The session logs its teardown. No test covers the teardown before
+/// handoff.
 pub(super) fn run(
     roots: &[ParsedPath],
     opts: &SnapshotOptions,
     budget: Budget,
-    ready: Reply<Ready>,
+    ready: Reply<Result<Created, CreateError>>,
     commands: &Receiver<Command>,
 ) {
-    let (com, warning) = match native_only().and_then(|()| ComGuard::init()) {
-        Ok(ok) => ok,
+    let com = match native_only().and_then(|()| ComGuard::init()) {
+        Ok(com) => com,
         Err(e) => {
-            let _ = ready.send(Ready(Some(Err(e))));
+            drop(ready.send(Err(e.into())));
             return;
         }
     };
-    let (session, created) = match requester::create(
+    let created = requester::create(
         &com,
         roots,
         opts,
         budget,
-        warning.into_iter().collect(),
         #[cfg(all(test, feature = "fault-injection"))]
         None,
-    ) {
-        Ok(ok) => ok,
-        Err(e) => {
-            let _ = ready.send(Ready(Some(Err(e))));
+    );
+    let session = match created {
+        Ok((session, mut created)) => {
+            created.history.com_security_fixed = com.security_fixed;
+            if let Err(unread) = ready.send(Ok(created)) {
+                // Tear down first: nothing else is left to do for the caller.
+                session.teardown();
+                drop(unread);
+                return;
+            }
+            session
+        }
+        Err(mut e) => {
+            e.history.com_security_fixed = com.security_fixed;
+            drop(ready.send(Err(e)));
             return;
         }
     };
-    if ready.send(Ready(Some(Ok(created)))).is_err() {
-        for issue in session.teardown() {
-            log::warn!("VSS cleanup: {issue}");
-        }
-        return;
-    }
-    // Nobody may be listening by the time an outcome is ready: what is not received is
-    // logged here.
     match commands.recv() {
         // The finish budget is the caller's deadline alone, never the create options: the
         // create's time-left cap says nothing about how long the finish may take.
         Ok(Command::Complete { deadline, reply }) => {
-            if let Err(unread) = reply.send(session.complete(&Budget::until(deadline))) {
-                let c = unread.0;
-                if let Err(e) = &c.notify {
-                    log::warn!("VSS completion nobody waited for: {e}");
-                }
-                for issue in &c.cleanup {
-                    log::warn!("VSS cleanup nobody waited for: {issue}");
-                }
-            }
+            drop(reply.send(session.complete(&Budget::until(deadline))));
         }
-        Ok(Command::Abort { reply }) => {
-            if let Err(unread) = reply.send(abort_result(session.teardown()))
-                && let Err(e) = unread.0
-            {
-                log::warn!("VSS abort nobody waited for: {e}");
-                for issue in &e.cleanup {
-                    log::warn!("VSS cleanup: {issue}");
-                }
-            }
-        }
+        Ok(Command::Abort { reply }) => drop(reply.send(session.teardown())),
+        // Handle dropped: nobody is left to receive the issues.
         Err(_) => {
-            // Handle dropped: nobody is left to receive the issues.
-            for issue in session.teardown() {
-                log::warn!("VSS cleanup after drop: {issue}");
-            }
+            session.teardown();
         }
     }
 }

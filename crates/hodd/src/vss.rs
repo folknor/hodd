@@ -15,59 +15,72 @@
 //! - In the `hodd-test` driver off Windows, the fake VSS seam (`crate::worker::seams`)
 //!   replaces that with a fake set whose worker reads live files, for the end-to-end tests
 //!   of the modes and the release. The `hodd` binary never reads it.
+//!
+//! Results keep hodd-vss's own types, which are portable. They become text where they are
+//! shown or recorded.
 
 use std::time::{Duration, Instant};
 
 use hodd_vss::{
-    BelowPartlyPresent, Completion, DeletionOutcome, Guid, OtherWriters, Phase, StatusReport,
-    WriterFinding, WriterPolicy, WriterSelector, path::ShadowMap,
+    BelowPartlyPresent, CleanupIssue, Completion, CreateError, Created, Guid, OtherWriters,
+    StatusReport, WriterFinding, WriterPolicy, WriterSelector, WriterStatus,
 };
 
 use crate::config::{ValidatedRoots, VssMode, VssWriters, WriterPreset};
 use crate::deadline::{Cutoff, Deadline};
 use crate::protocol::ResolverSpec;
-use crate::status::WriterStatus;
-
-/// What a created set offers the run.
-#[derive(Debug, Clone)]
-pub struct Created {
-    /// Windows snapshot-set id. The fake provider has no VSS set.
-    pub set_id: Option<Guid>,
-    /// Sent to the worker in the job.
-    pub resolver: ResolverSpec,
-    /// Writer statuses after Prepare and Snapshot.
-    pub writers: Vec<WriterStatus>,
-    /// Non-fatal writer findings under the policy (`consistency_unverified`).
-    pub findings: Vec<String>,
-    /// Other warnings (retried attempts, COM security).
-    pub warnings: Vec<String>,
-}
-
-impl Created {
-    pub fn label(&self) -> String {
-        match self.set_id {
-            Some(id) => format!("VSS snapshot set {id}"),
-            None => "VSS snapshot set".into(),
-        }
-    }
-}
 
 /// Outcome of `complete()` / `abort()`.
-#[derive(Debug, Clone, Default)]
-pub struct Finished {
+#[derive(Debug)]
+pub enum Finished {
+    Completed(Completion),
+    /// What the abort could not clean up.
+    Aborted(Vec<CleanupIssue>),
+    /// Why the wait ended without learning the outcome. The set may still exist.
+    Lost(String),
+}
+
+impl Finished {
     /// Everything succeeded (notification, deletion, no cleanup issue).
-    pub ok: bool,
-    /// `BackupComplete` was confirmed delivered to the writers (never, for an abort).
-    pub notified: bool,
-    /// Writer statuses after `BackupComplete` (empty for abort).
-    pub writers: Vec<WriterStatus>,
-    pub messages: Vec<String>,
+    pub fn ok(&self) -> bool {
+        match self {
+            Self::Completed(c) => c.ok(),
+            Self::Aborted(issues) => issues.is_empty(),
+            Self::Lost(_) => false,
+        }
+    }
+
+    /// Writer statuses after `BackupComplete`.
+    pub fn writers(&self) -> &[WriterStatus] {
+        match self {
+            Self::Completed(Completion {
+                writers: StatusReport::Collected(writers),
+                ..
+            }) => writers,
+            _ => &[],
+        }
+    }
+
+    /// What to report, one line each. There can be some while [`ok`](Self::ok).
+    pub fn messages(&self) -> Vec<String> {
+        match self {
+            Self::Completed(c) => c.problems(),
+            Self::Aborted(issues) => issues.iter().map(|i| format!("cleanup: {i}")).collect(),
+            Self::Lost(why) => vec![why.clone()],
+        }
+    }
 }
 
 /// A live snapshot set. `complete` and `abort` start the release and return at once; the
 /// caller decides how long to wait ([`release`]). Nothing joins the thread doing the work.
 pub trait ShadowSet: Send {
     fn created(&self) -> &Created;
+    /// Sent to the worker in the job.
+    fn resolver(&self) -> ResolverSpec {
+        ResolverSpec::Shadow {
+            map: self.created().map.clone(),
+        }
+    }
     /// `BackupComplete`, then delete and release. Call only after the snapshot is committed.
     /// `deadline` (hodd's release watchdog) alone bounds the asynchronous waits; sets
     /// without such waits ignore it.
@@ -106,51 +119,59 @@ pub struct Options {
     pub deadline: Deadline,
 }
 
-/// Why a set could not be created.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Failure {
-    pub message: String,
-    /// The writer findings that failed it, if that was the reason.
-    pub findings: Vec<String>,
-    /// The caller's bound that ended the create wait (a deadline in [`Options`], or a
-    /// console close), as opposed to a failure of VSS itself.
-    pub cutoff: Option<Cutoff>,
+/// Why a set could not be created. `Display` is the cause.
+#[derive(Debug)]
+pub enum Failure {
+    /// The caller's bound ended the create wait (a deadline in [`Options`], or a console
+    /// close), as opposed to a failure of VSS itself.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Cut {
+        cutoff: Cutoff,
+        /// A failure VSS had already reported by then.
+        error: Option<Box<CreateError>>,
+    },
+    Vss(Box<CreateError>),
+    /// VSS was never asked, or could not be waited for.
+    Other(String),
 }
 
 impl Failure {
-    pub fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            findings: Vec::new(),
-            cutoff: None,
+    /// The writer findings that failed it, if that was the reason.
+    pub fn findings(&self) -> &[WriterFinding] {
+        match self {
+            Self::Cut { error, .. } => error.as_ref().map_or(&[], |e| e.findings()),
+            Self::Vss(e) => e.findings(),
+            Self::Other(_) => &[],
         }
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn from_error(e: &hodd_vss::Error) -> Self {
-        Self {
-            message: match &e.kind {
-                hodd_vss::ErrorKind::RootBelowPartlyPresent { .. } => format!(
-                    "{e}. A preferred backup falls back to live files. A required backup uses the shadow copy and reports the root as an error."
-                ),
-                _ => e.to_string(),
-            },
-            findings: match &e.kind {
-                hodd_vss::ErrorKind::Writers { findings, .. } => {
-                    findings.iter().map(ToString::to_string).collect()
+    /// What `Display` leaves out, one line each.
+    pub fn details(&self) -> Vec<String> {
+        match self {
+            Self::Cut { error, .. } => error
+                .iter()
+                .flat_map(|e| std::iter::once(e.to_string()).chain(e.details()))
+                .collect(),
+            Self::Vss(e) => e.details().collect(),
+            Self::Other(_) => Vec::new(),
+        }
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cut { cutoff, .. } => write!(f, "the create did not finish within {cutoff}"),
+            Self::Vss(e) => {
+                e.fmt(f)?;
+                if matches!(e.kind(), hodd_vss::ErrorKind::RootBelowPartlyPresent { .. }) {
+                    f.write_str(
+                        ". A preferred backup falls back to live files. A required backup uses the shadow copy and reports the root as an error.",
+                    )?;
                 }
-                _ => Vec::new(),
-            },
-            cutoff: None,
-        }
-    }
-
-    #[cfg_attr(not(windows), allow(dead_code))]
-    fn cut(cutoff: Cutoff) -> Self {
-        Self {
-            message: format!("the create did not finish within {cutoff}"),
-            findings: Vec::new(),
-            cutoff: Some(cutoff),
+                Ok(())
+            }
+            Self::Other(why) => f.write_str(why),
         }
     }
 }
@@ -207,8 +228,7 @@ pub fn start(
 /// Result of releasing the snapshot set.
 #[derive(Debug)]
 pub enum Release {
-    Completed(Finished),
-    Aborted(Finished),
+    Finished(Finished),
     /// `complete()`/`abort()` did not return before `cutoff`; the release goes on without
     /// a listener and process exit is the backstop.
     Unfinished {
@@ -273,11 +293,7 @@ fn release_until(
             Err(cutoff) => return Release::Unfinished { completing, cutoff },
         };
         if let Some(f) = pending.wait(remaining) {
-            return if completing {
-                Release::Completed(f)
-            } else {
-                Release::Aborted(f)
-            };
+            return Release::Finished(f);
         }
     }
 }
@@ -307,111 +323,6 @@ pub fn writer_policy(w: &VssWriters) -> WriterPolicy {
                 .collect(),
             others: OtherWriters::Warn,
         },
-    }
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn writer_status(s: &hodd_vss::WriterStatus) -> WriterStatus {
-    WriterStatus {
-        name: s.identity.name.clone(),
-        state: s.state.to_string(),
-        phase: Some(s.phase.to_string()),
-        failure: (!s.failure.is_ok()).then(|| s.failure.to_string()),
-        consistency_unverified: s.consistency_unverified,
-    }
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-fn phase_is_creation(p: Phase) -> bool {
-    matches!(p, Phase::Prepare | Phase::Snapshot)
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-fn created_from_snapshot(
-    set_id: Guid,
-    map: &ShadowMap,
-    writers: &[hodd_vss::WriterStatus],
-    writer_warnings: &[WriterFinding],
-    warnings: &[String],
-    prior_failures: &[hodd_vss::Error],
-) -> Created {
-    let mut warnings = warnings.to_vec();
-    // The requester logs retries at debug level only; these warnings report their causes.
-    warnings.extend(
-        prior_failures
-            .iter()
-            .map(|e| format!("VSS attempt failed and was retried: {e}")),
-    );
-    Created {
-        set_id: Some(set_id),
-        resolver: ResolverSpec::Shadow { map: map.clone() },
-        writers: writers
-            .iter()
-            .filter(|w| phase_is_creation(w.phase))
-            .map(writer_status)
-            .collect(),
-        findings: writer_warnings.iter().map(ToString::to_string).collect(),
-        warnings,
-    }
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-fn finish_complete(outcome: Result<Completion, hodd_vss::Error>) -> Finished {
-    match outcome {
-        Ok(c) => finished(&c),
-        Err(e) => release_failure("complete", &e),
-    }
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-fn finish_abort(outcome: Result<Result<(), hodd_vss::Error>, hodd_vss::Error>) -> Finished {
-    match outcome {
-        Ok(Ok(())) => Finished {
-            ok: true,
-            ..Finished::default()
-        },
-        Ok(Err(e)) | Err(e) => release_failure("abort", &e),
-    }
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-fn release_failure(op: &str, e: &hodd_vss::Error) -> Finished {
-    Finished {
-        messages: vec![format!("{op}: {e}")],
-        ..Finished::default()
-    }
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-fn finished(c: &Completion) -> Finished {
-    let mut messages = Vec::new();
-    if let Err(e) = &c.notify {
-        messages.push(format!("BackupComplete: {e}"));
-    }
-    let writers = match &c.writers {
-        StatusReport::Collected(w) => w.iter().map(writer_status).collect(),
-        report @ StatusReport::Unavailable(_) => {
-            messages.push(format!("after BackupComplete: {report}"));
-            Vec::new()
-        }
-        StatusReport::NotCollected => Vec::new(),
-    };
-    let deleted = match &c.deletion {
-        DeletionOutcome::Deleted { .. } => true,
-        // The DeleteSnapshots cleanup issue below carries the hr, the count and the
-        // first undeleted id; rendering them here too would say it twice.
-        DeletionOutcome::Partial { .. } => false,
-        DeletionOutcome::NotAttempted => {
-            messages.push(c.deletion.to_string());
-            false
-        }
-    };
-    messages.extend(c.cleanup.iter().map(|i| format!("cleanup: {i}")));
-    Finished {
-        ok: c.notify.is_ok() && deleted && c.cleanup.is_empty(),
-        notified: c.notify.is_ok(),
-        writers,
-        messages,
     }
 }
 
@@ -447,7 +358,7 @@ impl Provider for Unavailable {
         _: &Options,
         _: BelowPartlyPresent,
     ) -> Result<Box<dyn ShadowSet>, Failure> {
-        Err(Failure::new(self.0.clone()))
+        Err(Failure::Other(self.0.clone()))
     }
 }
 
@@ -458,12 +369,9 @@ mod win {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use hodd_vss::{BelowPartlyPresent, Finishing, SnapshotOptions, SnapshotSet};
+    use hodd_vss::{BelowPartlyPresent, Finishing, LogUnread, SnapshotOptions, SnapshotSet};
 
-    use super::{
-        Created, Failure, Finished, Options, Pending, Provider, ShadowSet, created_from_snapshot,
-        finish_abort, finish_complete,
-    };
+    use super::{Created, Failure, Finished, Options, Pending, Provider, ShadowSet};
     use crate::config::ValidatedRoots;
     use crate::platform::{Wake, wait_for_output};
 
@@ -481,7 +389,7 @@ mod win {
             let o = SnapshotOptions::new(opts.writers.clone()).with_below_partly_present(below);
             let wake = Arc::new(
                 Wake::new()
-                    .map_err(|e| Failure::new(format!("creating VSS readiness event: {e}")))?,
+                    .map_err(|e| Failure::Other(format!("creating VSS readiness event: {e}")))?,
             );
             let notify = Arc::clone(&wake);
             let mut creating = SnapshotSet::start_with_notify(
@@ -490,63 +398,68 @@ mod win {
                 opts.deadline.instant(),
                 move || notify.notify(),
             )
-            .map_err(|e| Failure::from_error(&e))?;
+            .map_err(|e| Failure::Vss(Box::new(e)))?;
             let set = loop {
                 let deadline = opts.deadline.live();
                 let now = Instant::now();
-                // Dropping `creating` abandons the create; the worker tears it down.
-                let remaining = deadline.remaining(now).map_err(Failure::cut)?;
+                let remaining = match deadline.remaining(now) {
+                    Ok(left) => left,
+                    // The worker tears the create down.
+                    Err(cutoff) => {
+                        return Err(Failure::Cut {
+                            cutoff,
+                            error: creating.abandon().map(Box::new),
+                        });
+                    }
+                };
                 match creating.wait(Duration::ZERO) {
                     Ok(Ok(set)) => break set,
                     Ok(Err(e)) => {
                         // The library's own timeout at our deadline is our cutoff.
+                        let e = Box::new(e);
                         return Err(match opts.deadline.live().remaining(Instant::now()) {
-                            Err(cutoff) => Failure::cut(cutoff),
-                            Ok(_) => Failure::from_error(&e),
+                            Err(cutoff) => Failure::Cut {
+                                cutoff,
+                                error: Some(e),
+                            },
+                            Ok(_) => Failure::Vss(e),
                         });
                     }
                     Err(still) => creating = still,
                 }
                 let library = creating.deadline().saturating_duration_since(now);
                 wait_for_output(&wake, remaining.min(library))
-                    .map_err(|e| Failure::new(format!("waiting for VSS create: {e}")))?;
+                    .map_err(|e| Failure::Other(format!("waiting for VSS create: {e}")))?;
             };
-            let created = created_from_snapshot(
-                set.set_id(),
-                set.map(),
-                set.writers(),
-                set.writer_warnings(),
-                set.warnings(),
-                set.prior_failures(),
-            );
-            for s in set.snapshots() {
+            // Logged here and not by the consumers: nothing acts on the snapshots themselves.
+            for s in &set.created().snapshots {
                 log::info!(
                     "{}: shadow copy {} of {} at {}",
-                    created.label(),
+                    set.created().label(),
                     s.snapshot_id,
                     s.volume,
                     s.device.display()
                 );
             }
-            Ok(Box::new(Real { set, created, wake }))
+            Ok(Box::new(Real { set, wake }))
         }
     }
 
     struct Real {
         set: SnapshotSet,
-        created: Created,
         wake: Arc<Wake>,
     }
 
     impl ShadowSet for Real {
         fn created(&self) -> &Created {
-            &self.created
+            self.set.created()
         }
 
         fn complete(self: Box<Self>, deadline: Instant) -> Box<dyn Pending> {
             Box::new(Waiting {
                 finishing: Some(self.set.complete(deadline)),
-                done: finish_complete,
+                op: "complete",
+                done: Finished::Completed,
                 wake: self.wake,
             })
         }
@@ -554,7 +467,8 @@ mod win {
         fn abort(self: Box<Self>) -> Box<dyn Pending> {
             Box::new(Waiting {
                 finishing: Some(self.set.abort()),
-                done: finish_abort,
+                op: "abort",
+                done: Finished::Aborted,
                 wake: self.wake,
             })
         }
@@ -565,29 +479,46 @@ mod win {
     }
 
     /// A library release in flight and how its outcome maps to [`Finished`].
-    struct Waiting<T, F> {
+    struct Waiting<T: LogUnread> {
         finishing: Option<Finishing<T>>,
-        done: F,
+        op: &'static str,
+        done: fn(T) -> Finished,
         wake: Arc<Wake>,
     }
 
-    impl<T: Send, F: Fn(Result<T, hodd_vss::Error>) -> Finished + Send> Pending for Waiting<T, F> {
+    impl<T: LogUnread + Send> Pending for Waiting<T> {
         fn wait(&mut self, timeout: Duration) -> Option<Finished> {
             let finishing = self.finishing.take()?;
             if let Err(e) = wait_for_output(&self.wake, timeout) {
-                return Some(Finished {
-                    messages: vec![format!("waiting for VSS release: {e}")],
-                    ..Finished::default()
-                });
+                return Some(Finished::Lost(format!(
+                    "{}: waiting for VSS release: {e}",
+                    self.op
+                )));
             }
             match finishing.wait(Duration::ZERO) {
-                Ok(outcome) => Some((self.done)(outcome)),
+                Ok(Ok(outcome)) => Some((self.done)(outcome)),
+                Ok(Err(e)) => Some(Finished::Lost(format!("{}: {e}", self.op))),
                 Err(still) => {
                     self.finishing = Some(still);
                     None
                 }
             }
         }
+    }
+}
+
+/// A set of nothing, for the fake and test providers.
+#[cfg(any(test, not(windows)))]
+fn empty_set(set_id: Guid) -> Created {
+    Created {
+        set_id,
+        snapshots: Vec::new(),
+        map: hodd_vss::path::ShadowMap::default(),
+        inventory: Vec::new(),
+        writers: Vec::new(),
+        findings: Vec::new(),
+        drive_warnings: Vec::new(),
+        history: hodd_vss::CreateHistory::default(),
     }
 }
 
@@ -602,14 +533,60 @@ mod fake {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
+    use hodd_vss::{
+        AttemptError, CleanupIssue, CleanupStep, Completion, CreateError, ErrorKind, Guid, HResult,
+        Phase, StatusReport, WriterFinding, WriterIdentity, WriterState, WriterStatus,
+    };
+
     use super::{Created, Done, Failure, Finished, Options, Pending, Provider, ShadowSet};
     use crate::protocol::ResolverSpec;
-    use crate::status::WriterStatus;
-    use crate::worker::seams::{FAKE_VSS, FAKE_VSS_LOG, FakeVssMode};
+    use crate::worker::seams::{FAKE_VSS_LOG, FakeVssMode};
 
     pub struct Fake {
         pub mode: FakeVssMode,
         pub log: Option<PathBuf>,
+    }
+
+    const SET: Guid = Guid {
+        data1: 0xfa4e,
+        ..Guid::NIL
+    };
+
+    fn writer(state: WriterState, failure: HResult) -> WriterStatus {
+        WriterStatus {
+            phase: Phase::Snapshot,
+            identity: WriterIdentity {
+                instance_id: Guid::NIL,
+                class_id: Guid::NIL,
+                name: "Fake Writer".into(),
+            },
+            state,
+            raw_state: 0,
+            failure,
+            consistency_unverified: false,
+        }
+    }
+
+    /// A writer that failed the set, an abort that failed too, and COM security that was
+    /// already fixed.
+    fn failure() -> CreateError {
+        let failed = HResult(-1);
+        let mut attempt = AttemptError::new(ErrorKind::Writers {
+            phase: Phase::Snapshot,
+            findings: vec![WriterFinding::Failed(writer(
+                WriterState::FailedAtFreeze,
+                failed,
+            ))],
+        });
+        attempt.set_id = Some(SET);
+        attempt.cleanup.push(CleanupIssue {
+            set_id: SET,
+            step: CleanupStep::Abort,
+            hr: failed,
+        });
+        let mut e = CreateError::from(attempt);
+        e.history.com_security_fixed = true;
+        e
     }
 
     /// A release that never returns, in real time.
@@ -645,50 +622,39 @@ mod fake {
         ) -> Result<Box<dyn ShadowSet>, Failure> {
             if self.mode == FakeVssMode::Fail {
                 note(self.log.as_deref(), "create-failed");
-                return Err(Failure {
-                    message: format!("fake VSS failure ({FAKE_VSS}=fail)"),
-                    findings: vec!["writer `Fake Writer` failed-at-freeze at snapshot".into()],
-                    cutoff: None,
-                });
+                return Err(Failure::Vss(Box::new(failure())));
             }
             note(self.log.as_deref(), "create");
             Ok(Box::new(FakeSet {
-                hang: self.mode == FakeVssMode::Hang,
+                mode: self.mode,
                 log: self.log.clone(),
                 created: Created {
-                    set_id: None,
-                    resolver: ResolverSpec::Live,
-                    writers: vec![WriterStatus {
-                        name: "Fake Writer".into(),
-                        state: "stable".into(),
-                        phase: Some("snapshot".into()),
-                        failure: None,
-                        consistency_unverified: false,
-                    }],
-                    findings: Vec::new(),
-                    warnings: Vec::new(),
+                    writers: vec![writer(WriterState::Stable, HResult::S_OK)],
+                    ..super::empty_set(SET)
                 },
             }))
         }
     }
 
     struct FakeSet {
-        hang: bool,
+        mode: FakeVssMode,
         log: Option<PathBuf>,
         created: Created,
     }
 
     impl FakeSet {
-        fn finish(&self, event: &str, notified: bool) -> Box<dyn Pending> {
+        fn finish(&self, event: &str, finished: Finished) -> Box<dyn Pending> {
             note(self.log.as_deref(), event);
-            if self.hang {
+            if self.mode == FakeVssMode::Hang {
                 return Box::new(Hung);
             }
-            Box::new(Done(Some(Finished {
-                ok: true,
-                notified,
-                ..Finished::default()
-            })))
+            if self.mode == FakeVssMode::Lost {
+                return Box::new(Done(Some(Finished::Lost(format!(
+                    "{event}: {}",
+                    ErrorKind::WorkerLost
+                )))));
+            }
+            Box::new(Done(Some(finished)))
         }
     }
 
@@ -696,11 +662,34 @@ mod fake {
         fn created(&self) -> &Created {
             &self.created
         }
+        fn resolver(&self) -> ResolverSpec {
+            ResolverSpec::Live
+        }
         fn complete(self: Box<Self>, _deadline: std::time::Instant) -> Box<dyn Pending> {
-            self.finish("complete", true)
+            let writers = if self.mode == FakeVssMode::StatusUnavailable {
+                StatusReport::Unavailable(
+                    ErrorKind::Timeout {
+                        op: "GatherWriterStatus",
+                        cancel: None,
+                    }
+                    .into(),
+                )
+            } else {
+                StatusReport::NotCollected
+            };
+            self.finish(
+                "complete",
+                Finished::Completed(Completion {
+                    set_id: SET,
+                    notify: Ok(()),
+                    writers,
+                    deleted: 1,
+                    cleanup: Vec::new(),
+                }),
+            )
         }
         fn abort(self: Box<Self>) -> Box<dyn Pending> {
-            self.finish("abort", false)
+            self.finish("abort", Finished::Aborted(Vec::new()))
         }
         fn leave(self: Box<Self>) {}
     }
@@ -793,6 +782,7 @@ mod tests {
         log: Log,
         /// Set: the release hangs on this clock. Unset: it is over at once.
         hang: Option<FakeClock>,
+        resolver: ResolverSpec,
         created: Created,
     }
 
@@ -801,10 +791,10 @@ mod tests {
             if let Some(clock) = &self.hang {
                 return Box::new(Stalled(clock.clone()));
             }
-            Box::new(Done(Some(Finished {
-                ok: true,
-                notified,
-                ..Finished::default()
+            Box::new(Done(Some(if notified {
+                Finished::Completed(successful_completion())
+            } else {
+                Finished::Aborted(Vec::new())
             })))
         }
     }
@@ -812,6 +802,9 @@ mod tests {
     impl ShadowSet for TestSet {
         fn created(&self) -> &Created {
             &self.created
+        }
+        fn resolver(&self) -> ResolverSpec {
+            self.resolver.clone()
         }
         fn complete(self: Box<Self>, deadline: Instant) -> Box<dyn Pending> {
             self.log.push("complete");
@@ -839,13 +832,7 @@ mod tests {
     }
 
     fn created() -> Created {
-        Created {
-            set_id: None,
-            resolver: ResolverSpec::Live,
-            writers: Vec::new(),
-            findings: Vec::new(),
-            warnings: Vec::new(),
-        }
+        empty_set(Guid::NIL)
     }
 
     impl Provider for TestProvider {
@@ -857,11 +844,12 @@ mod tests {
         ) -> Result<Box<dyn ShadowSet>, Failure> {
             self.log.push("create");
             if self.fail || (self.partly_present && below == BelowPartlyPresent::Refuse) {
-                return Err(Failure::new("boom"));
+                return Err(Failure::Other("boom".into()));
             }
             Ok(Box::new(TestSet {
                 log: self.log.clone(),
                 hang: None,
+                resolver: ResolverSpec::Live,
                 created: created(),
             }))
         }
@@ -904,7 +892,7 @@ mod tests {
         ));
         assert!(matches!(
             start(VssMode::Required, &bad, roots, &opts()),
-            Start::Failed(e) if e.message == "boom"
+            Start::Failed(e) if e.to_string() == "boom"
         ));
         assert!(matches!(
             start(VssMode::Preferred, &ok, roots, &opts()),
@@ -912,7 +900,7 @@ mod tests {
         ));
         assert!(matches!(
             start(VssMode::Preferred, &bad, roots, &opts()),
-            Start::Fallback(e) if e.message == "boom"
+            Start::Fallback(e) if e.to_string() == "boom"
         ));
         // A root the walker cannot read in the shadow: preferred reads it live, required keeps
         // the set for the others.
@@ -938,10 +926,8 @@ mod tests {
             Box::new(TestSet {
                 log: log.clone(),
                 hang: None,
-                created: Created {
-                    resolver,
-                    ..created()
-                },
+                resolver,
+                created: created(),
             })
         };
         let device = format!(
@@ -983,6 +969,7 @@ mod tests {
             Box::new(TestSet {
                 log: log.clone(),
                 hang,
+                resolver: ResolverSpec::Live,
                 created: created(),
             })
         };
@@ -991,12 +978,12 @@ mod tests {
         let by = t + Duration::from_secs(5);
         assert!(matches!(
             release(set(None), Finish::Complete { by }, wait(t, Duration::from_secs(5))),
-            Release::Completed(f) if f.ok && f.notified
+            Release::Finished(f) if f.ok() && matches!(f, Finished::Completed(_))
         ));
         assert_eq!(log.deadlines(), vec![by]);
         assert!(matches!(
             release(set(None), Finish::Abort, wait(t, Duration::from_secs(5))),
-            Release::Aborted(f) if f.ok && !f.notified
+            Release::Finished(f) if f.ok() && matches!(f, Finished::Aborted(_))
         ));
         assert_eq!(log.get(), vec!["complete", "abort"]);
 
@@ -1025,6 +1012,7 @@ mod tests {
             Box::new(TestSet {
                 log: log.clone(),
                 hang,
+                resolver: ResolverSpec::Live,
                 created: created(),
             })
         };
@@ -1100,6 +1088,7 @@ mod tests {
         let set = Box::new(TestSet {
             log: Log::default(),
             hang: Some(clock.clone()),
+            resolver: ResolverSpec::Live,
             created: created(),
         });
         assert!(matches!(
@@ -1132,6 +1121,7 @@ mod tests {
         let set = Box::new(TestSet {
             log: Log::default(),
             hang: Some(clock.clone()),
+            resolver: ResolverSpec::Live,
             created: created(),
         });
         assert!(matches!(
@@ -1180,239 +1170,80 @@ mod tests {
         assert!(matches!(p.required[1], WriterSelector::Class(_)));
     }
 
-    #[test]
-    fn writer_state_names_in_status_json() -> anyhow::Result<()> {
-        use hodd_vss::WriterState::*;
-
-        let cases = [
-            (Unknown, "unknown"),
-            (Stable, "stable"),
-            (WaitingForFreeze, "waiting-for-freeze"),
-            (WaitingForThaw, "waiting-for-thaw"),
-            (WaitingForPostSnapshot, "waiting-for-post-snapshot"),
-            (WaitingForBackupComplete, "waiting-for-backup-complete"),
-            (FailedAtIdentify, "failed-at-identify"),
-            (FailedAtPrepareBackup, "failed-at-prepare-backup"),
-            (FailedAtPrepareSnapshot, "failed-at-prepare-snapshot"),
-            (FailedAtFreeze, "failed-at-freeze"),
-            (FailedAtThaw, "failed-at-thaw"),
-            (FailedAtPostSnapshot, "failed-at-post-snapshot"),
-            (FailedAtBackupComplete, "failed-at-backup-complete"),
-            (FailedAtPreRestore, "failed-at-pre-restore"),
-            (FailedAtPostRestore, "failed-at-post-restore"),
-            (FailedAtBackupShutdown, "failed-at-backup-shutdown"),
-            (Other(42), "other(42)"),
-            (Other(-1), "other(-1)"),
-        ];
-        for (state, name) in cases {
-            let status = writer_status(&hodd_vss::WriterStatus {
-                phase: Phase::Snapshot,
-                identity: hodd_vss::WriterIdentity {
-                    instance_id: Guid::NIL,
-                    class_id: Guid::NIL,
-                    name: "Test Writer".into(),
-                },
-                state,
-                raw_state: 0,
-                failure: hodd_vss::HResult::S_OK,
-                consistency_unverified: false,
-            });
-            assert_eq!(serde_json::to_value(status)?["state"], name);
-        }
-        Ok(())
-    }
-
-    fn reported_writer(phase: Phase) -> hodd_vss::WriterStatus {
-        hodd_vss::WriterStatus {
-            phase,
-            identity: hodd_vss::WriterIdentity {
-                instance_id: Guid::NIL,
-                class_id: Guid::NIL,
-                name: "Test Writer".into(),
-            },
-            state: hodd_vss::WriterState::FailedAtFreeze,
-            raw_state: 9,
-            failure: hodd_vss::HResult(-1),
-            consistency_unverified: true,
-        }
-    }
-
-    fn snapshot_error() -> hodd_vss::Error {
-        hodd_vss::Error::new(hodd_vss::ErrorKind::NoRoots)
-    }
-
     fn successful_completion() -> Completion {
         Completion {
+            set_id: Guid::NIL,
             notify: Ok(()),
             writers: StatusReport::NotCollected,
-            deletion: DeletionOutcome::Deleted { deleted: 1 },
+            deleted: 1,
             cleanup: Vec::new(),
         }
     }
 
     #[test]
-    fn created_status_filters_writers_and_orders_warnings() {
-        let map = ShadowMap::default();
-        let created = created_from_snapshot(
-            Guid::NIL,
-            &map,
-            &[
-                reported_writer(Phase::Inventory),
-                reported_writer(Phase::Prepare),
-                reported_writer(Phase::Snapshot),
-                reported_writer(Phase::Complete),
-            ],
-            &[WriterFinding::MissingSelector(WriterSelector::Name(
-                "NTDS".into(),
-            ))],
-            &["requester warning".into()],
-            &[snapshot_error()],
-        );
-
-        assert_eq!(created.set_id, Some(Guid::NIL));
-        assert!(matches!(created.resolver, ResolverSpec::Shadow { map: actual } if actual == map));
-        assert_eq!(
-            created.writers,
-            [
-                writer_status(&reported_writer(Phase::Prepare)),
-                writer_status(&reported_writer(Phase::Snapshot)),
-            ]
-        );
-        assert_eq!(created.findings, ["required writer `NTDS` not present"]);
-        assert_eq!(
-            created.warnings,
-            [
-                "requester warning",
-                "VSS attempt failed and was retried: at least one source root is required",
-            ]
-        );
-    }
-
-    #[test]
-    fn completion_status_maps_deletion_and_cleanup() {
+    fn a_release_reports_what_happened() {
         let mut completion = successful_completion();
-        let result = finished(&completion);
-        assert!(result.ok && result.notified);
-        assert!(result.writers.is_empty());
-        assert!(result.messages.is_empty());
+        completion.writers = StatusReport::Unavailable(hodd_vss::ErrorKind::NoRoots.into());
+        let f = Finished::Completed(completion);
+        assert!(f.ok() && f.writers().is_empty());
+        assert_eq!(f.messages().len(), 1, "{:?}", f.messages());
 
-        let hr = hodd_vss::HResult(-1);
-        completion.deletion = DeletionOutcome::Partial {
-            hr,
-            deleted: 1,
-            first_undeleted: Some(Guid::NIL),
-        };
-        let result = finished(&completion);
-        assert!(!result.ok && result.notified);
-        assert!(result.messages.is_empty());
+        let mut completion = successful_completion();
+        completion.notify = Err(hodd_vss::ErrorKind::NoRoots.into());
+        let f = Finished::Completed(completion);
+        assert!(!f.ok());
 
-        completion.cleanup.push(hodd_vss::CleanupIssue {
-            op: "DeleteSnapshots",
-            hr,
-            detail: Some(format!("deleted 1, first undeleted {}", Guid::NIL)),
-        });
-        let result = finished(&completion);
-        assert!(!result.ok && result.notified);
+        let f = Finished::Aborted(vec![CleanupIssue {
+            set_id: Guid::NIL,
+            step: hodd_vss::CleanupStep::Abort,
+            hr: hodd_vss::HResult(-1),
+        }]);
+        assert!(!f.ok());
         assert_eq!(
-            result.messages,
+            f.messages(),
             [format!(
-                "cleanup: DeleteSnapshots failed: 0xFFFFFFFF (deleted 1, first undeleted {})",
+                "cleanup: AbortBackup failed for VSS snapshot set {}: 0xFFFFFFFF",
                 Guid::NIL
             )]
         );
 
-        completion.deletion = DeletionOutcome::Deleted { deleted: 1 };
-        assert!(!finished(&completion).ok);
-
-        completion.cleanup.clear();
-        completion.deletion = DeletionOutcome::NotAttempted;
-        let result = finished(&completion);
-        assert!(!result.ok && result.notified);
-        assert_eq!(result.messages, ["shadow copy deletion not attempted"]);
+        let f = Finished::Lost("abort: gone".into());
+        assert!(!f.ok());
+        assert_eq!(f.messages(), ["abort: gone"]);
     }
 
+    /// A create cut by the run's own bound still reports what VSS had said by then.
     #[test]
-    fn completion_status_maps_notification_and_writer_reports() {
-        let mut completion = successful_completion();
-        completion.writers = StatusReport::Collected(vec![reported_writer(Phase::Complete)]);
-        let result = finished(&completion);
-        assert!(result.ok && result.notified);
-        assert_eq!(
-            result.writers,
-            [WriterStatus {
-                name: "Test Writer".into(),
-                state: "failed-at-freeze".into(),
-                phase: Some("complete".into()),
-                failure: Some("0xFFFFFFFF".into()),
-                consistency_unverified: true,
-            }]
-        );
-        assert!(result.messages.is_empty());
-
-        completion.writers = StatusReport::Unavailable(snapshot_error());
-        let result = finished(&completion);
-        assert!(result.ok && result.notified);
-        assert!(result.writers.is_empty());
-        assert_eq!(
-            result.messages,
-            [
-                "after BackupComplete: writer status unavailable: at least one source root is required"
-            ]
-        );
-
-        completion.writers = StatusReport::NotCollected;
-        completion.notify = Err(snapshot_error());
-        let result = finish_complete(Ok(completion));
-        assert!(!result.ok && !result.notified);
-        assert!(result.writers.is_empty());
-        assert_eq!(
-            result.messages,
-            ["BackupComplete: at least one source root is required"]
-        );
-    }
-
-    #[test]
-    fn release_status_maps_abort_and_lost_completion() {
-        let result = finish_abort(Ok(Ok(())));
-        assert!(result.ok && !result.notified);
-        assert!(result.writers.is_empty());
-        assert!(result.messages.is_empty());
-
-        for outcome in [Ok(Err(snapshot_error())), Err(snapshot_error())] {
-            let result = finish_abort(outcome);
-            assert!(!result.ok && !result.notified);
-            assert!(result.writers.is_empty());
-            assert_eq!(
-                result.messages,
-                ["abort: at least one source root is required"]
-            );
-        }
-
-        let result = finish_complete(Err(snapshot_error()));
-        assert!(!result.ok && !result.notified);
-        assert!(result.writers.is_empty());
-        assert_eq!(
-            result.messages,
-            ["complete: at least one source root is required"]
-        );
-    }
-
-    #[test]
-    fn writer_error_names_the_missing_writer() {
-        use hodd_vss::WriterFinding;
-
-        let f = WriterFinding::MissingSelector(WriterSelector::Name("NTDS".into()));
-        assert_eq!(f.to_string(), "required writer `NTDS` not present");
-        let e = hodd_vss::Error::new(hodd_vss::ErrorKind::Writers {
-            phase: Phase::Prepare,
-            findings: vec![f],
-        });
+    fn a_failure_keeps_its_findings_and_details() {
+        let error = || {
+            let mut e: CreateError = hodd_vss::ErrorKind::Writers {
+                phase: hodd_vss::Phase::Prepare,
+                findings: vec![WriterFinding::MissingSelector(WriterSelector::Name(
+                    "NTDS".into(),
+                ))],
+            }
+            .into();
+            e.history.com_security_fixed = true;
+            Box::new(e)
+        };
+        let vss = Failure::Vss(error());
         assert!(
-            e.kind
-                .to_string()
+            vss.to_string()
                 .contains("required writer `NTDS` not present")
         );
-        let fail = Failure::from_error(&e);
-        assert_eq!(fail.findings, vec!["required writer `NTDS` not present"]);
+        assert_eq!(vss.findings().len(), 1);
+        assert_eq!(vss.details().len(), 1, "{:?}", vss.details());
+
+        let cut = Failure::Cut {
+            cutoff: Cutoff::Run,
+            error: Some(error()),
+        };
+        assert_eq!(
+            cut.to_string(),
+            "the create did not finish within the run's max-runtime"
+        );
+        assert_eq!(cut.findings().len(), 1);
+        assert_eq!(cut.details()[0], vss.to_string());
+        assert_eq!(cut.details()[1..], vss.details());
     }
 }

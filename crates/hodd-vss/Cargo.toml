@@ -21,6 +21,8 @@ serde = { workspace = true, optional = true }
 
 [dev-dependencies]
 anyhow.workspace = true
+# For the portable half of the Windows worker, which other targets build only for its tests.
+log.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]

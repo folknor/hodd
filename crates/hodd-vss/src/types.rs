@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::{Duration, SystemTime};
 
-use crate::error::{CleanupIssue, Error, HResult};
-use crate::writer::WriterPolicy;
+use crate::error::{CleanupIssue, CreateHistory, Error, HResult, set_label};
+use crate::path::ShadowMap;
+use crate::writer::{WriterFinding, WriterPolicy};
 
 /// GUID in Windows memory layout (Data1..3 little-endian in [`Guid::to_bytes_le`]).
 /// `Display` is the canonical lowercase `{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}`; `FromStr`
@@ -306,64 +307,90 @@ pub enum StatusReport {
     Unavailable(Error),
 }
 
-impl fmt::Display for StatusReport {
+/// A drive whose directories above the backup roots will not be read from the set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveWarning {
+    /// `C:\`.
+    pub drive: String,
+    pub why: String,
+}
+
+impl fmt::Display for DriveWarning {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotCollected => f.write_str("writer status not collected"),
-            Self::Collected(statuses) => {
-                write!(f, "collected {} writer status record(s)", statuses.len())
-            }
-            Self::Unavailable(error) => write!(f, "writer status unavailable: {error}"),
-        }
+        write!(
+            f,
+            "directories above the backup roots on {} are recorded without their metadata: {}",
+            self.drive, self.why
+        )
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DeletionOutcome {
-    Deleted {
-        deleted: i32,
-    },
-    Partial {
-        hr: HResult,
-        deleted: i32,
-        first_undeleted: Option<Guid>,
-    },
-    /// e.g. the worker was lost or panicked before deleting.
-    NotAttempted,
+/// A created set, as plain data.
+#[derive(Debug)]
+pub struct Created {
+    pub set_id: Guid,
+    pub snapshots: Vec<Snapshot>,
+    pub map: ShadowMap,
+    pub inventory: Vec<WriterIdentity>,
+    /// Prepare and Snapshot statuses.
+    pub writers: Vec<WriterStatus>,
+    /// Writer findings the policy accepted.
+    pub findings: Vec<WriterFinding>,
+    /// Only a set has these: without one nothing is recorded from it, so the consequence
+    /// they state would be false of a failed create.
+    pub drive_warnings: Vec<DriveWarning>,
+    pub history: CreateHistory,
 }
 
-impl fmt::Display for DeletionOutcome {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Deleted { deleted } => write!(f, "deleted {deleted} shadow copy/copies"),
-            Self::Partial {
-                hr,
-                deleted,
-                first_undeleted,
-            } => {
-                write!(
-                    f,
-                    "shadow copy deletion incomplete: {hr} (deleted {deleted})"
-                )?;
-                if let Some(id) = first_undeleted {
-                    write!(f, ", first undeleted {id}")?;
-                }
-                Ok(())
-            }
-            Self::NotAttempted => f.write_str("shadow copy deletion not attempted"),
-        }
+impl Created {
+    pub fn label(&self) -> String {
+        set_label(self.set_id)
+    }
+
+    /// Warnings other than [`findings`](Self::findings), one line each.
+    pub fn details(&self) -> impl Iterator<Item = String> {
+        self.history
+            .details()
+            .chain(self.drive_warnings.iter().map(ToString::to_string))
     }
 }
 
 /// Outcome of [`SnapshotSet::complete`](crate::SnapshotSet).
 #[derive(Debug)]
 pub struct Completion {
+    pub set_id: Guid,
     /// `BackupComplete` call and wait.
     pub notify: Result<(), Error>,
     /// Writer statuses for [`Phase::Complete`] (diagnostics only).
     pub writers: StatusReport,
-    pub deletion: DeletionOutcome,
+    /// Shadow copies VSS counted as deleted.
+    pub deleted: i32,
+    /// Includes a deletion that did not finish.
     pub cleanup: Vec<CleanupIssue>,
+}
+
+impl Completion {
+    /// The writers were told and the set is gone. Whether the writers' status could be read
+    /// afterwards says nothing about either.
+    pub fn ok(&self) -> bool {
+        self.notify.is_ok() && self.cleanup.is_empty()
+    }
+
+    /// Everything worth telling an operator, one line each. There can be some while
+    /// [`ok`](Self::ok).
+    pub fn problems(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Err(e) = &self.notify {
+            lines.push(format!("BackupComplete: {e}"));
+        }
+        if let StatusReport::Unavailable(e) = &self.writers {
+            lines.push(format!(
+                "after BackupComplete: writer status unavailable: {e}"
+            ));
+        }
+        lines.extend(self.cleanup.iter().map(|issue| format!("cleanup: {issue}")));
+        lines
+    }
 }
 
 const FILETIME_UNIX_DIFF_SECS: u64 = 11_644_473_600;
@@ -437,6 +464,58 @@ mod tests {
         // 1601 itself and i64::MAX must not panic
         let _ = filetime_to_system_time(0);
         let _ = filetime_to_system_time(i64::MAX);
+    }
+
+    /// Only the notification and the cleanup decide `ok`; an unreadable writer status is
+    /// reported all the same.
+    #[test]
+    fn completion_problems_and_ok() {
+        use crate::error::{CleanupStep, ErrorKind};
+
+        let mut done = Completion {
+            set_id: Guid::NIL,
+            notify: Ok(()),
+            writers: StatusReport::NotCollected,
+            deleted: 1,
+            cleanup: Vec::new(),
+        };
+        assert!(done.ok() && done.problems().is_empty());
+
+        done.writers = StatusReport::Unavailable(ErrorKind::NoRoots.into());
+        assert!(done.ok());
+        assert_eq!(
+            done.problems(),
+            [
+                "after BackupComplete: writer status unavailable: at least one source root is required"
+            ]
+        );
+
+        done.writers = StatusReport::NotCollected;
+        done.cleanup.push(CleanupIssue {
+            set_id: Guid::NIL,
+            step: CleanupStep::Delete {
+                deleted: 1,
+                first_undeleted: None,
+            },
+            hr: HResult(-1),
+        });
+        assert!(!done.ok());
+        assert_eq!(
+            done.problems(),
+            [format!(
+                "cleanup: DeleteSnapshots failed for VSS snapshot set {}: 0xFFFFFFFF \
+                 (deleted 1, first undeleted unknown)",
+                Guid::NIL
+            )]
+        );
+
+        done.cleanup.clear();
+        done.notify = Err(ErrorKind::NoRoots.into());
+        assert!(!done.ok());
+        assert_eq!(
+            done.problems(),
+            ["BackupComplete: at least one source root is required"]
+        );
     }
 
     #[test]

@@ -8,7 +8,7 @@ use crate::hresult_names::{
     NAMES, S_OK, VSS_E_SNAPSHOT_SET_IN_PROGRESS, VSS_E_WRITERERROR_RETRYABLE,
 };
 use crate::path::PathError;
-use crate::types::{CancelResult, Phase};
+use crate::types::{CancelResult, Guid, Phase};
 use crate::writer::WriterFinding;
 
 /// An `HRESULT`. `Display`: `VSS_E_BAD_STATE (0x80042301)`; unknown values are hex only.
@@ -44,21 +44,52 @@ impl fmt::Display for HResult {
     }
 }
 
-/// A problem during teardown. Attached to the primary result; never replaces it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// How a snapshot set is named in text, with the id `vssadmin delete shadows` works from.
+pub(crate) fn set_label(set_id: Guid) -> String {
+    format!("VSS snapshot set {set_id}")
+}
+
+/// The teardown call that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupStep {
+    /// `AbortBackup`.
+    Abort,
+    /// `DeleteSnapshots` on the whole set, which can stop partway.
+    Delete {
+        deleted: i32,
+        first_undeleted: Option<Guid>,
+    },
+}
+
+/// A problem during teardown. Attached to the primary result; never replaces it. Nothing is
+/// torn down before the set was started, so there is always a set to name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CleanupIssue {
-    pub op: &'static str,
+    pub set_id: Guid,
+    pub step: CleanupStep,
     pub hr: HResult,
-    pub detail: Option<String>,
 }
 
 impl fmt::Display for CleanupIssue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} failed: {}", self.op, self.hr)?;
-        if let Some(d) = &self.detail {
-            write!(f, " ({d})")?;
+        let set = set_label(self.set_id);
+        match self.step {
+            CleanupStep::Abort => write!(f, "AbortBackup failed for {set}: {}", self.hr),
+            CleanupStep::Delete {
+                deleted,
+                first_undeleted,
+            } => {
+                write!(
+                    f,
+                    "DeleteSnapshots failed for {set}: {} (deleted {deleted}, first undeleted ",
+                    self.hr
+                )?;
+                match first_undeleted {
+                    Some(id) => write!(f, "{id})"),
+                    None => f.write_str("unknown)"),
+                }
+            }
         }
-        Ok(())
     }
 }
 
@@ -140,8 +171,6 @@ pub enum ErrorKind {
     BadDevice { device: String },
     #[error("snapshot creation timestamp {ticks} is out of range")]
     BadTimestamp { ticks: i64 },
-    #[error("cleanup failed")]
-    CleanupFailed,
     #[error("could not spawn the VSS worker thread: {0}")]
     WorkerSpawn(#[source] io::Error),
     #[error("the VSS worker thread exited without a result")]
@@ -182,27 +211,15 @@ impl ErrorKind {
     }
 }
 
-/// The crate's error: a kind plus teardown issues and retry history.
+/// One failed operation. A create that failed is a [`CreateError`].
 #[derive(Debug)]
 pub struct Error {
     pub kind: ErrorKind,
-    pub cleanup: Vec<CleanupIssue>,
-    pub attempts: u32,
-    pub prior_failures: Vec<Error>,
-    /// An eligible retry was skipped because its backoff would exhaust the remaining budget,
-    /// or because the budget ran out during the backoff.
-    pub retry_skipped_for_budget: bool,
 }
 
 impl Error {
     pub fn new(kind: ErrorKind) -> Self {
-        Error {
-            kind,
-            cleanup: Vec::new(),
-            attempts: 1,
-            prior_failures: Vec::new(),
-            retry_skipped_for_budget: false,
-        }
+        Error { kind }
     }
 }
 
@@ -214,26 +231,7 @@ impl From<ErrorKind> for Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.kind)?;
-        if self.attempts > 1 {
-            write!(f, " (after {} attempts)", self.attempts)?;
-        }
-        if self.retry_skipped_for_budget {
-            write!(
-                f,
-                "; retry skipped because the snapshot budget could not cover the backoff"
-            )?;
-        }
-        if !self.cleanup.is_empty() {
-            write!(f, "; {} cleanup issue(s)", self.cleanup.len())?;
-        }
-        for issue in &self.cleanup {
-            write!(f, "; cleanup: {issue}")?;
-        }
-        for prior in &self.prior_failures {
-            write!(f, "; earlier attempt: {prior}")?;
-        }
-        Ok(())
+        self.kind.fmt(f)
     }
 }
 
@@ -243,9 +241,191 @@ impl std::error::Error for Error {
     }
 }
 
+/// One requester attempt that failed, after its teardown. `Display` is the cause, the set
+/// and a count of cleanup issues; [`details`](Self::details) has what is counted.
+#[derive(Debug)]
+pub struct AttemptError {
+    /// `None` if the attempt failed before it started a set.
+    pub set_id: Option<Guid>,
+    pub kind: ErrorKind,
+    /// Writer findings that did not fail the attempt.
+    pub findings: Vec<WriterFinding>,
+    pub cleanup: Vec<CleanupIssue>,
+}
+
+impl AttemptError {
+    pub fn new(kind: ErrorKind) -> Self {
+        Self {
+            set_id: None,
+            kind,
+            findings: Vec::new(),
+            cleanup: Vec::new(),
+        }
+    }
+
+    /// What `Display` leaves out, one line each.
+    pub fn details(&self) -> impl Iterator<Item = String> {
+        self.findings
+            .iter()
+            .map(|finding| format!("seen before the failure: {finding}"))
+            .chain(self.cleanup.iter().map(|issue| format!("cleanup: {issue}")))
+    }
+}
+
+impl fmt::Display for AttemptError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.kind.fmt(f)?;
+        if let Some(id) = self.set_id {
+            write!(f, " ({})", set_label(id))?;
+        }
+        if !self.cleanup.is_empty() {
+            write!(f, "; {} cleanup issue(s)", self.cleanup.len())?;
+        }
+        Ok(())
+    }
+}
+
+/// What a create went through before its outcome. A set and a failure both carry it, so
+/// neither can be returned without it.
+#[derive(Debug, Default)]
+pub struct CreateHistory {
+    /// The process had fixed its COM security before the requester could, so its policy is
+    /// unknown.
+    pub com_security_fixed: bool,
+    /// Failed attempts that were retried, oldest first.
+    pub prior_failures: Vec<AttemptError>,
+}
+
+impl CreateHistory {
+    /// One line for each thing worth telling an operator.
+    pub fn details(&self) -> impl Iterator<Item = String> {
+        self.com_security_fixed
+            .then(|| COM_SECURITY_FIXED.to_owned())
+            .into_iter()
+            .chain(self.prior_failures.iter().zip(1..).flat_map(|(e, n)| {
+                std::iter::once(format!("VSS attempt {n} failed and was retried: {e}")).chain(
+                    e.details()
+                        .map(move |detail| format!("VSS attempt {n}: {detail}")),
+                )
+            }))
+    }
+}
+
+pub(crate) const COM_SECURITY_FIXED: &str = "COM security already fixed by the process; policy unknown \
+     (writer callbacks may fail with access-denied events)";
+
+/// Why no set came back.
+#[derive(Debug)]
+pub enum CreateCause {
+    /// The last attempt failed.
+    Attempt {
+        failure: Box<AttemptError>,
+        /// An eligible retry was skipped because its backoff would exhaust the remaining
+        /// budget, or because the budget ran out during the backoff.
+        retry_skipped_for_budget: bool,
+    },
+    /// It failed outside any attempt: setup, root discovery, a wait that expired, or a lost
+    /// worker. What the attempts were doing is then not known here.
+    Other(Error),
+}
+
+/// A create that failed. `Display` is the cause; [`details`](Self::details) has the rest.
+#[derive(Debug)]
+pub struct CreateError {
+    pub cause: CreateCause,
+    pub history: CreateHistory,
+}
+
+impl CreateError {
+    pub fn kind(&self) -> &ErrorKind {
+        match &self.cause {
+            CreateCause::Attempt { failure, .. } => &failure.kind,
+            CreateCause::Other(e) => &e.kind,
+        }
+    }
+
+    /// The writer findings that failed it, if that was the reason.
+    pub fn findings(&self) -> &[WriterFinding] {
+        match self.kind() {
+            ErrorKind::Writers { findings, .. } => findings,
+            _ => &[],
+        }
+    }
+
+    /// What `Display` leaves out, one line each.
+    pub fn details(&self) -> impl Iterator<Item = String> {
+        let attempt = match &self.cause {
+            CreateCause::Attempt { failure, .. } => Some(failure),
+            CreateCause::Other(_) => None,
+        };
+        attempt
+            .into_iter()
+            .flat_map(|failure| failure.details())
+            .chain(self.history.details())
+    }
+}
+
+impl From<AttemptError> for CreateError {
+    fn from(failure: AttemptError) -> Self {
+        Self {
+            cause: CreateCause::Attempt {
+                failure: Box::new(failure),
+                retry_skipped_for_budget: false,
+            },
+            history: CreateHistory::default(),
+        }
+    }
+}
+
+impl From<Error> for CreateError {
+    fn from(e: Error) -> Self {
+        Self {
+            cause: CreateCause::Other(e),
+            history: CreateHistory::default(),
+        }
+    }
+}
+
+impl From<ErrorKind> for CreateError {
+    fn from(kind: ErrorKind) -> Self {
+        Error::new(kind).into()
+    }
+}
+
+impl fmt::Display for CreateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.cause {
+            CreateCause::Attempt {
+                failure,
+                retry_skipped_for_budget,
+            } => {
+                failure.fmt(f)?;
+                let prior = self.history.prior_failures.len();
+                if prior > 0 {
+                    write!(f, " (after {} attempts)", prior + 1)?;
+                }
+                if *retry_skipped_for_budget {
+                    f.write_str(
+                        "; retry skipped because the snapshot budget could not cover the backoff",
+                    )?;
+                }
+                Ok(())
+            }
+            CreateCause::Other(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for CreateError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        std::error::Error::source(self.kind())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::writer::WriterSelector;
 
     #[test]
     fn display_and_fallback() {
@@ -272,6 +452,71 @@ mod tests {
         assert!(HResult(0x8004_24FF_u32.cast_signed()).is_vss_error());
         assert!(!HResult(0x8004_22FF_u32.cast_signed()).is_vss_error());
         assert!(!HResult(0x8004_2500_u32.cast_signed()).is_vss_error());
+    }
+
+    /// A failure names its cause alone. Everything else is a line of its own, so a bounded
+    /// status entry cannot cut the cleanup issues off.
+    #[test]
+    fn a_create_error_lists_its_history_apart_from_its_cause() {
+        let set = |n| Guid {
+            data1: n,
+            ..Guid::NIL
+        };
+        let hr = HResult(0x8000_4005_u32.cast_signed());
+        let mut first = AttemptError::new(ErrorKind::NoRoots);
+        first.set_id = Some(set(1));
+        first.cleanup.push(CleanupIssue {
+            set_id: set(1),
+            step: CleanupStep::Abort,
+            hr,
+        });
+        let mut last = AttemptError::new(ErrorKind::NotNative);
+        last.set_id = Some(set(2));
+        last.findings
+            .push(WriterFinding::MissingSelector(WriterSelector::Name(
+                "NTDS".into(),
+            )));
+        last.cleanup.push(CleanupIssue {
+            set_id: set(2),
+            step: CleanupStep::Delete {
+                deleted: 1,
+                first_undeleted: Some(set(3)),
+            },
+            hr,
+        });
+        let mut e = CreateError::from(last);
+        e.history = CreateHistory {
+            com_security_fixed: true,
+            prior_failures: vec![first],
+        };
+        assert_eq!(
+            e.to_string(),
+            "process is not native (running under WOW64 or emulation); refused by policy \
+             (VSS snapshot set {00000002-0000-0000-0000-000000000000}); 1 cleanup issue(s) \
+             (after 2 attempts)"
+        );
+        assert_eq!(
+            e.details().collect::<Vec<_>>(),
+            [
+                "seen before the failure: required writer `NTDS` not present",
+                "cleanup: DeleteSnapshots failed for VSS snapshot set \
+                 {00000002-0000-0000-0000-000000000000}: E_FAIL (0x80004005) (deleted 1, first \
+                 undeleted {00000003-0000-0000-0000-000000000000})",
+                COM_SECURITY_FIXED,
+                "VSS attempt 1 failed and was retried: at least one source root is required \
+                 (VSS snapshot set {00000001-0000-0000-0000-000000000000}); 1 cleanup issue(s)",
+                "VSS attempt 1: cleanup: AbortBackup failed for VSS snapshot set \
+                 {00000001-0000-0000-0000-000000000000}: E_FAIL (0x80004005)",
+            ]
+        );
+        // A create that failed outside an attempt claims none, but keeps the COM fact.
+        let mut e = CreateError::from(ErrorKind::WorkerLost);
+        e.history.com_security_fixed = true;
+        assert_eq!(
+            e.to_string(),
+            "the VSS worker thread exited without a result"
+        );
+        assert_eq!(e.details().collect::<Vec<_>>(), [COM_SECURITY_FIXED]);
     }
 
     #[test]

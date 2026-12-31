@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use crate::error::Error;
+use crate::error::{AttemptError, CreateCause, CreateError, CreateHistory};
 
 /// The shortest backoff between attempts.
 const BACKOFF_MIN: Duration = Duration::from_secs(5);
@@ -21,11 +21,9 @@ pub(crate) fn jittered_backoff(random: u64) -> Duration {
 #[derive(Debug)]
 pub(crate) struct Retried<T> {
     pub value: T,
-    /// Attempts made, this one included.
-    pub attempts: u32,
-    /// The failures of the earlier attempts, oldest first. Keep the full errors:
-    /// callers use their Display output to report teardown issues after success.
-    pub prior: Vec<Error>,
+    /// The failures of the earlier attempts, oldest first. Whole, so that teardown issues are
+    /// still reported after success.
+    pub prior: Vec<AttemptError>,
 }
 
 /// Runs `attempt` until it succeeds, fails with a non-retryable error, has used its
@@ -41,36 +39,38 @@ pub(crate) fn run<T>(
     retries: u32,
     mut remaining: impl FnMut() -> Duration,
     mut backoff: impl FnMut() -> Duration,
-    mut sleep: impl FnMut(&Error, Duration),
-    mut attempt: impl FnMut() -> Result<T, Error>,
-) -> Result<Retried<T>, Error> {
+    mut sleep: impl FnMut(&AttemptError, Duration),
+    mut attempt: impl FnMut() -> Result<T, Box<AttemptError>>,
+) -> Result<Retried<T>, CreateError> {
     let mut prior = Vec::new();
     let mut attempts = 0u32;
     loop {
         attempts += 1;
         match attempt() {
-            Ok(value) => {
-                return Ok(Retried {
-                    value,
-                    attempts,
-                    prior,
-                });
-            }
-            Err(mut e) => {
-                if e.kind.is_retryable() && attempts <= retries {
+            Ok(value) => return Ok(Retried { value, prior }),
+            Err(failure) => {
+                let mut retry_skipped_for_budget = false;
+                if failure.kind.is_retryable() && attempts <= retries {
                     let wait = backoff();
                     if wait < remaining() {
-                        sleep(&e, wait);
+                        sleep(&failure, wait);
                         if !remaining().is_zero() {
-                            prior.push(e);
+                            prior.push(*failure);
                             continue;
                         }
                     }
-                    e.retry_skipped_for_budget = true;
+                    retry_skipped_for_budget = true;
                 }
-                e.attempts = attempts;
-                e.prior_failures = prior;
-                return Err(e);
+                return Err(CreateError {
+                    cause: CreateCause::Attempt {
+                        failure,
+                        retry_skipped_for_budget,
+                    },
+                    history: CreateHistory {
+                        com_security_fixed: false,
+                        prior_failures: prior,
+                    },
+                });
             }
         }
     }
@@ -81,18 +81,30 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
-    use crate::error::{CleanupIssue, ErrorKind, HResult};
+    use crate::error::{CleanupIssue, CleanupStep, ErrorKind, HResult};
     use crate::hresult_names::VSS_E_SNAPSHOT_SET_IN_PROGRESS;
+    use crate::types::Guid;
 
-    fn retryable() -> Error {
-        Error::new(ErrorKind::Com {
+    fn retryable() -> Box<AttemptError> {
+        Box::new(AttemptError::new(ErrorKind::Com {
             op: "StartSnapshotSet",
             hr: HResult(VSS_E_SNAPSHOT_SET_IN_PROGRESS),
-        })
+        }))
     }
 
-    fn fatal() -> Error {
-        Error::new(ErrorKind::NoRoots)
+    fn fatal() -> Box<AttemptError> {
+        Box::new(AttemptError::new(ErrorKind::NoRoots))
+    }
+
+    /// Whether the failure says a retry was skipped for the budget.
+    fn skipped(e: &CreateError) -> bool {
+        matches!(
+            e.cause,
+            CreateCause::Attempt {
+                retry_skipped_for_budget: true,
+                ..
+            }
+        )
     }
 
     /// Runs the loop over scripted attempt results with a fake clock: `budget` is the
@@ -101,8 +113,8 @@ mod tests {
         retries: u32,
         budget: Duration,
         overrun: Duration,
-        results: Vec<Result<u8, Error>>,
-    ) -> (Result<Retried<u8>, Error>, Vec<Duration>) {
+        results: Vec<Result<u8, Box<AttemptError>>>,
+    ) -> (Result<Retried<u8>, CreateError>, Vec<Duration>) {
         let left = Cell::new(budget);
         let mut slept = Vec::new();
         let mut results = results.into_iter();
@@ -131,7 +143,7 @@ mod tests {
     fn first_success_makes_one_attempt() {
         let (out, slept) = script(3, Duration::from_mins(1), Duration::ZERO, vec![Ok(7)]);
         let r = out.expect("the first attempt succeeds");
-        assert_eq!((r.value, r.attempts, r.prior.len()), (7, 1, 0));
+        assert_eq!((r.value, r.prior.len()), (7, 0));
         assert!(slept.is_empty());
     }
 
@@ -139,11 +151,14 @@ mod tests {
     fn success_after_retries_keeps_the_earlier_failures() {
         let mut first = retryable();
         let cleanup = CleanupIssue {
-            op: "DeleteSnapshots",
+            set_id: Guid::NIL,
+            step: CleanupStep::Delete {
+                deleted: 1,
+                first_undeleted: None,
+            },
             hr: HResult(0x8000_4005_u32.cast_signed()),
-            detail: Some("deleted 1; first undeleted unknown".into()),
         };
-        first.cleanup.push(cleanup.clone());
+        first.cleanup.push(cleanup);
         let (out, slept) = script(
             3,
             Duration::from_mins(1),
@@ -151,12 +166,9 @@ mod tests {
             vec![Err(first), Err(retryable()), Ok(1)],
         );
         let r = out.expect("the third attempt succeeds");
-        assert_eq!((r.attempts, r.prior.len()), (3, 2));
+        assert_eq!(r.prior.len(), 2);
         assert_eq!(slept.len(), 2);
         assert_eq!(r.prior[0].cleanup, vec![cleanup]);
-        assert!(r.prior[0].to_string().contains(
-            "cleanup: DeleteSnapshots failed: E_FAIL (0x80004005) (deleted 1; first undeleted unknown)"
-        ));
     }
 
     #[test]
@@ -168,8 +180,8 @@ mod tests {
             vec![Err(fatal())],
         );
         let e = out.expect_err("a non-retryable failure is final");
-        assert_eq!(e.attempts, 1);
-        assert!(!e.retry_skipped_for_budget);
+        assert!(e.history.prior_failures.is_empty());
+        assert!(!skipped(&e));
         assert!(slept.is_empty());
     }
 
@@ -182,10 +194,9 @@ mod tests {
             vec![Err(retryable()), Err(fatal())],
         );
         let e = out.expect_err("the terminal failure is returned");
-        assert!(matches!(e.kind, ErrorKind::NoRoots));
-        assert_eq!(e.attempts, 2);
-        assert_eq!(e.prior_failures.len(), 1);
-        assert!(e.prior_failures[0].kind.is_retryable());
+        assert!(matches!(e.kind(), ErrorKind::NoRoots));
+        assert_eq!(e.history.prior_failures.len(), 1);
+        assert!(e.history.prior_failures[0].kind.is_retryable());
     }
 
     #[test]
@@ -197,8 +208,8 @@ mod tests {
             vec![Err(retryable()), Err(retryable()), Err(retryable())],
         );
         let e = out.expect_err("the retries run out");
-        assert_eq!((e.attempts, e.prior_failures.len()), (3, 2));
-        assert!(!e.retry_skipped_for_budget);
+        assert_eq!(e.history.prior_failures.len(), 2);
+        assert!(!skipped(&e));
         assert_eq!(slept.len(), 2);
         let (out, _) = script(
             0,
@@ -206,7 +217,8 @@ mod tests {
             Duration::ZERO,
             vec![Err(retryable())],
         );
-        assert_eq!(out.expect_err("no retries allowed").attempts, 1);
+        let e = out.expect_err("no retries allowed");
+        assert!(e.history.prior_failures.is_empty());
     }
 
     #[test]
@@ -219,8 +231,8 @@ mod tests {
             vec![Err(retryable())],
         );
         let e = out.expect_err("the retry is skipped");
-        assert!(e.retry_skipped_for_budget);
-        assert_eq!(e.attempts, 1);
+        assert!(skipped(&e));
+        assert!(e.history.prior_failures.is_empty());
         assert!(slept.is_empty());
     }
 
@@ -233,9 +245,9 @@ mod tests {
             vec![Err(retryable())],
         );
         let e = out.expect_err("the last failure is returned");
-        assert!(e.kind.is_retryable());
-        assert!(e.retry_skipped_for_budget);
-        assert_eq!((e.attempts, e.prior_failures.len()), (1, 0));
+        assert!(e.kind().is_retryable());
+        assert!(skipped(&e));
+        assert_eq!(e.history.prior_failures.len(), 0);
         assert_eq!(slept.len(), 1);
     }
 }

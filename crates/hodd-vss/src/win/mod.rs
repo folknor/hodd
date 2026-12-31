@@ -12,16 +12,15 @@ use std::any::Any;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SendError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::error::{Error, ErrorKind};
+use crate::error::{CleanupIssue, CreateError, Error, ErrorKind};
 use crate::path;
-use crate::types::{Completion, Guid, Snapshot, SnapshotOptions, WriterIdentity, WriterStatus};
-use crate::writer::WriterFinding;
+use crate::reply::{LogUnread, Notify, Reply, Unread, published_failure};
+use crate::types::{Completion, Created, SnapshotOptions};
 use com::Budget;
-use requester::Created;
 pub use volume::probe_ancestor;
 use worker::Command;
 
@@ -46,13 +45,13 @@ const PHASE_TIMEOUT: Duration = Duration::from_secs(180);
 /// All COM work runs on one worker thread owned by the set; this handle holds only plain data
 /// and the command channel, so it is `Send` and usable from STA or non-COM threads. No call
 /// joins the worker: a join can hang in COM, also while unwinding. The worker owns cleanup
-/// whether or not anyone is still listening for its reply, and logs what nobody received.
+/// whether or not anyone is still listening for its reply, and logs its outcome. A reply
+/// nobody takes logs itself.
 ///
 /// Finish with [`complete`](Self::complete) after the backup is committed to its destination,
 /// or [`abort`](Self::abort); both hand back a [`Finishing`] the caller waits on for as long
 /// as it chooses. [`leave`](Self::leave) keeps the set until process exit. Dropping the
-/// handle signals abort without waiting: the worker cleans up on its own and logs any issue
-/// with `log::warn!`; process exit is the last backstop (releasing the requester deletes the
+/// handle signals abort without waiting: the worker cleans up on its own; process exit is the last backstop (releasing the requester deletes the
 /// auto-release set).
 pub struct SnapshotSet {
     data: Created,
@@ -60,62 +59,10 @@ pub struct SnapshotSet {
     notify: Option<Notify>,
 }
 
-type Notify = Arc<dyn Fn() + Send + Sync>;
-
-/// A single reply. Publish its value or disconnect before waking the receiver.
-pub(super) struct Reply<T> {
-    sender: Sender<T>,
-    // Fields drop in declaration order. Disconnect before notifying on worker loss.
-    _notify: NotifyOnDrop,
-}
-
-impl<T> Reply<T> {
-    fn channel(notify: Option<Notify>) -> (Self, Receiver<T>) {
-        let (sender, receiver) = mpsc::channel();
-        let reply = Self {
-            sender,
-            _notify: NotifyOnDrop(notify),
-        };
-        (reply, receiver)
-    }
-
-    fn send(self, value: T) -> Result<(), SendError<T>> {
-        self.sender.send(value)
-    }
-}
-
-struct NotifyOnDrop(Option<Notify>);
-
-impl Drop for NotifyOnDrop {
-    fn drop(&mut self) {
-        if let Some(notify) = &self.0 {
-            notify();
-        }
-    }
-}
-
-// A buffered send can succeed just before the receiver is dropped. Keep the
-// fallback with the payload so it also runs when an unread result is discarded.
-struct Ready(Option<Result<Created, Error>>);
-
-impl Drop for Ready {
-    fn drop(&mut self) {
-        match &self.0 {
-            Some(Ok(created)) => {
-                for prior in &created.prior_failures {
-                    log::warn!("abandoned VSS create, earlier attempt: {prior}");
-                }
-            }
-            Some(Err(e)) => log::warn!("abandoned VSS create failed: {e}"),
-            None => {}
-        }
-    }
-}
-
 /// A create in progress ([`SnapshotSet::start`]). Dropping it abandons the create: the
 /// worker sees both channels gone and tears down whatever it built.
 pub struct Creating {
-    ready: Receiver<Ready>,
+    ready: Receiver<Unread<Result<Created, CreateError>>>,
     commands: Sender<Command>,
     deadline: Instant,
     notify: Option<Notify>,
@@ -127,20 +74,28 @@ impl Creating {
         self.deadline
     }
 
+    /// Gives the create up. Returns the failure it had already published, if any. Any
+    /// other outcome logs the problems it carries, and the worker tears a set down.
+    pub fn abandon(self) -> Option<CreateError> {
+        published_failure(&self.ready)
+    }
+
     /// Waits up to `timeout` for the create. `Err(self)` only when this slice ran out and the
     /// create may still finish; every other outcome is terminal: the set, the create's
     /// failure, its own deadline passing (`Timeout`) or the worker's loss.
-    pub fn wait(self, timeout: Duration) -> Result<Result<SnapshotSet, Error>, Self> {
+    pub fn wait(self, timeout: Duration) -> Result<Result<SnapshotSet, CreateError>, Self> {
         let now = Instant::now();
         if now >= self.deadline {
-            return Ok(Err(Error::new(ErrorKind::Timeout {
-                op: "create",
-                cancel: None,
+            return Ok(Err(self.abandon().unwrap_or_else(|| {
+                ErrorKind::Timeout {
+                    op: "create",
+                    cancel: None,
+                }
+                .into()
             })));
         }
         match self.ready.recv_timeout(timeout.min(self.deadline - now)) {
-            Ok(mut ready) => Ok(ready
-                .0
+            Ok(ready) => Ok(ready
                 .take()
                 .unwrap_or_else(|| Err(ErrorKind::WorkerLost.into()))
                 .map(|data| SnapshotSet {
@@ -149,11 +104,11 @@ impl Creating {
                     notify: self.notify,
                 })),
             Err(RecvTimeoutError::Timeout) => Err(self),
-            Err(RecvTimeoutError::Disconnected) => Ok(Err(Error::new(ErrorKind::WorkerLost))),
+            Err(RecvTimeoutError::Disconnected) => Ok(Err(ErrorKind::WorkerLost.into())),
         }
     }
 
-    fn wait_to_end(mut self) -> Result<SnapshotSet, Error> {
+    fn wait_to_end(mut self) -> Result<SnapshotSet, CreateError> {
         loop {
             match self.wait(LONGEST_WAIT) {
                 Ok(result) => return result,
@@ -164,17 +119,19 @@ impl Creating {
 }
 
 /// A `complete` or `abort` in progress. Dropping it stops listening; the worker still
-/// finishes and logs what it would have reported.
-pub struct Finishing<T> {
-    reply: Receiver<T>,
+/// finishes, and what it would have reported is logged.
+pub struct Finishing<T: LogUnread> {
+    reply: Receiver<Unread<T>>,
 }
 
-impl<T> Finishing<T> {
+impl<T: LogUnread> Finishing<T> {
     /// Waits up to `timeout`. `Err(self)` only when this slice ran out; a lost worker is
     /// `WorkerLost`.
     pub fn wait(self, timeout: Duration) -> Result<Result<T, Error>, Self> {
         match self.reply.recv_timeout(timeout) {
-            Ok(value) => Ok(Ok(value)),
+            Ok(reply) => Ok(reply
+                .take()
+                .ok_or_else(|| Error::new(ErrorKind::WorkerLost))),
             Err(RecvTimeoutError::Timeout) => Err(self),
             Err(RecvTimeoutError::Disconnected) => Ok(Err(Error::new(ErrorKind::WorkerLost))),
         }
@@ -191,7 +148,7 @@ impl SnapshotSet {
         roots: &[impl AsRef<Path>],
         opts: &SnapshotOptions,
         deadline: Option<Instant>,
-    ) -> Result<Creating, Error> {
+    ) -> Result<Creating, CreateError> {
         let (creating, _worker) = Self::start_inner(roots, opts, deadline, None)?;
         Ok(creating)
     }
@@ -206,7 +163,7 @@ impl SnapshotSet {
         opts: &SnapshotOptions,
         deadline: Option<Instant>,
         notify: impl Fn() + Send + Sync + 'static,
-    ) -> Result<Creating, Error> {
+    ) -> Result<Creating, CreateError> {
         let (creating, _worker) = Self::start_inner(roots, opts, deadline, Some(Arc::new(notify)))?;
         Ok(creating)
     }
@@ -217,7 +174,7 @@ impl SnapshotSet {
         opts: &SnapshotOptions,
         deadline: Option<Instant>,
         notify: Option<Notify>,
-    ) -> Result<(Creating, JoinHandle<()>), Error> {
+    ) -> Result<(Creating, JoinHandle<()>), CreateError> {
         let parsed = roots
             .iter()
             .map(|r| {
@@ -259,49 +216,15 @@ impl SnapshotSet {
         roots: &[impl AsRef<Path>],
         opts: &SnapshotOptions,
         deadline: Option<Instant>,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, CreateError> {
         Self::start(roots, opts, deadline)?.wait_to_end()
     }
 
-    pub fn set_id(&self) -> Guid {
-        self.data.set_id
+    pub fn created(&self) -> &Created {
+        &self.data
     }
 
-    pub fn snapshots(&self) -> &[Snapshot] {
-        &self.data.snapshots
-    }
-
-    pub fn map(&self) -> &path::ShadowMap {
-        &self.data.map
-    }
-
-    pub fn inventory(&self) -> &[WriterIdentity] {
-        &self.data.inventory
-    }
-
-    /// Prepare and Snapshot statuses.
-    pub fn writers(&self) -> &[WriterStatus] {
-        &self.data.writers
-    }
-
-    pub fn writer_warnings(&self) -> &[WriterFinding] {
-        &self.data.writer_warnings
-    }
-
-    pub fn warnings(&self) -> &[String] {
-        &self.data.warnings
-    }
-
-    pub fn attempts(&self) -> u32 {
-        self.data.attempts
-    }
-
-    /// Failed attempts that were retried.
-    pub fn prior_failures(&self) -> &[Error] {
-        &self.data.prior_failures
-    }
-
-    fn send<T>(self, command: impl FnOnce(Reply<T>) -> Command) -> Finishing<T> {
+    fn send<T: LogUnread>(self, command: impl FnOnce(Reply<T>) -> Command) -> Finishing<T> {
         let (reply, rx) = Reply::channel(self.notify);
         // A send to a lost worker drops the reply sender with it: the wait sees WorkerLost.
         _ = self.commands.send(command(reply));
@@ -322,7 +245,8 @@ impl SnapshotSet {
     }
 
     /// Aborts the backup (`AbortBackup`), deletes the set and releases the requester.
-    pub fn abort(self) -> Finishing<Result<(), Error>> {
+    /// Reports what it could not clean up.
+    pub fn abort(self) -> Finishing<Vec<CleanupIssue>> {
         self.send(|reply| Command::Abort { reply })
     }
 
@@ -348,8 +272,6 @@ impl std::fmt::Debug for SnapshotSet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-    use std::sync::mpsc::TryRecvError;
 
     use windows_core::GUID;
 
@@ -369,14 +291,15 @@ mod tests {
             required: Vec::new(),
             others: OtherWriters::Warn,
         });
-        let (com, _) = ComGuard::init()?;
+        let com = ComGuard::init()?;
         let budget = Budget::until(Instant::now() + Duration::from_secs(60));
         let observer = Session::observer(&com, &budget)?;
 
         let (creating, worker) = SnapshotSet::start_inner(&[root], &opts, None, None)?;
         let set = creating.wait_to_end()?;
         let ids: Vec<GUID> = set
-            .snapshots()
+            .created()
+            .snapshots
             .iter()
             .map(|s| {
                 let id = s.snapshot_id;
@@ -405,32 +328,5 @@ mod tests {
             );
         }
         Ok(())
-    }
-
-    #[test]
-    fn reply_notifies_after_publication_or_disconnect() {
-        for value in [Some(42), None] {
-            let (sender, receiver) = mpsc::channel();
-            let receiver = Mutex::new(receiver);
-            let (observed, result) = mpsc::channel();
-            let reply = Reply {
-                sender,
-                _notify: NotifyOnDrop(Some(Arc::new(move || {
-                    let receiver = receiver
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    assert!(observed.send(receiver.try_recv()).is_ok());
-                }))),
-            };
-            if let Some(value) = value {
-                assert!(reply.send(value).is_ok());
-            } else {
-                drop(reply);
-            }
-            assert_eq!(
-                result.try_recv(),
-                Ok(value.ok_or(TryRecvError::Disconnected))
-            );
-        }
     }
 }

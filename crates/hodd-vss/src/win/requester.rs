@@ -7,12 +7,12 @@ use super::com::{Budget, ComGuard};
 use super::session::Session;
 use super::status::guid;
 use super::volume::{self, LiveTopology, lossy, to_path};
-use crate::error::{Error, ErrorKind};
+use crate::error::{AttemptError, CreateError, CreateHistory, Error, ErrorKind};
 use crate::path::{ParsedPath, ShadowMap};
 use crate::plan::{self, PlanError, SourceRoot};
 use crate::retry;
 use crate::types::{
-    Guid, Phase, Snapshot, SnapshotOptions, StatusReport, WriterIdentity, WriterStatus,
+    Created, Phase, Snapshot, SnapshotOptions, StatusReport, WriterIdentity, WriterStatus,
     filetime_to_system_time,
 };
 use crate::writer::{WriterFinding, WriterPolicy, decide};
@@ -23,31 +23,17 @@ const CREATE_RETRIES: u32 = 2;
 #[cfg(all(test, feature = "fault-injection"))]
 type AfterSnapshot<'a> = Option<&'a mut dyn FnMut(&Session<'_>) -> Result<(), Error>>;
 
-/// Plain-data result of a successful create, handed to the caller's thread.
-#[derive(Debug)]
-pub(crate) struct Created {
-    pub set_id: Guid,
-    pub snapshots: Vec<Snapshot>,
-    pub map: ShadowMap,
-    pub inventory: Vec<WriterIdentity>,
-    pub writers: Vec<WriterStatus>,
-    pub writer_warnings: Vec<WriterFinding>,
-    pub warnings: Vec<String>,
-    pub attempts: u32,
-    pub prior_failures: Vec<Error>,
-}
-
 /// Discovers roots once, then runs fresh requester attempts under the same soft budget
 /// using [`retry::run`]. The budget was fixed by the caller before the worker thread
-/// started, so worker and COM setup count against it.
+/// started, so worker and COM setup count against it. The caller fills in the COM part of the
+/// history, on success and on failure.
 pub(crate) fn create<'com>(
     com: &'com ComGuard,
     roots: &[ParsedPath],
     opts: &SnapshotOptions,
     budget: Budget,
-    warnings: Vec<String>,
     #[cfg(all(test, feature = "fault-injection"))] mut after_snapshot: AfterSnapshot<'_>,
-) -> Result<(Session<'com>, Created), Error> {
+) -> Result<(Session<'com>, Created), CreateError> {
     // The drives' own directories, for the metadata of what lies above a root. Failing to
     // find one only costs that metadata. The lookups do share the budget, so with little of
     // it left they can still be what makes a later mandatory step run out.
@@ -68,17 +54,17 @@ pub(crate) fn create<'com>(
     let sources = roots
         .iter()
         .map(|root| volume::discover(root, &budget))
-        .collect::<Result<Vec<_>, _>>()?;
-    let (drives, drive_warnings) =
+        .collect::<Result<Vec<_>, Error>>()?;
+    let (drives, mut drive_warnings) =
         plan::stable_drives(before, |drive| volume::discover(drive, &budget));
     let retried = retry::run(
         CREATE_RETRIES,
         || budget.remaining(),
         || retry::jittered_backoff(RandomState::new().build_hasher().finish()),
         |e, backoff| {
-            // Debug only: the failure is returned in `prior_failures` and the caller
-            // reports it, so it is logged once.
-            log::debug!("VSS attempt failed ({e}); retrying in {backoff:?}");
+            // The failure is also returned in the history, but the process may end before
+            // anything is returned.
+            log::info!("VSS attempt failed ({e}); retrying in {backoff:?}");
             std::thread::sleep(backoff);
         },
         // `attempt` has fully torn down its requester before returning an error.
@@ -95,11 +81,9 @@ pub(crate) fn create<'com>(
         },
     )?;
     let (session, mut created) = retried.value;
-    created
-        .warnings
-        .splice(0..0, warnings.into_iter().chain(drive_warnings));
-    created.attempts = retried.attempts;
-    created.prior_failures = retried.prior;
+    drive_warnings.append(&mut created.drive_warnings);
+    created.drive_warnings = drive_warnings;
+    created.history.prior_failures = retried.prior;
     Ok((session, created))
 }
 
@@ -110,9 +94,11 @@ fn attempt<'com>(
     opts: &SnapshotOptions,
     budget: &Budget,
     #[cfg(all(test, feature = "fault-injection"))] after_snapshot: &mut AfterSnapshot<'_>,
-) -> Result<(Session<'com>, Created), Error> {
-    let mut session = Session::open(com, budget)?;
-    let result = steps(&mut session, sources, drives, opts, budget);
+) -> Result<(Session<'com>, Created), Box<AttemptError>> {
+    let mut session =
+        Session::open(com, budget).map_err(|e| Box::new(AttemptError::new(e.kind)))?;
+    let mut findings = Vec::new();
+    let result = steps(&mut session, sources, drives, opts, budget, &mut findings);
     #[cfg(all(test, feature = "fault-injection"))]
     let result = result.and_then(|created| {
         if let Some(inject) = after_snapshot {
@@ -121,14 +107,21 @@ fn attempt<'com>(
         Ok(created)
     });
     match result {
-        Ok(created) => Ok((session, created)),
-        Err(mut e) => {
-            e.cleanup.extend(session.teardown());
-            Err(e)
+        Ok(mut created) => {
+            created.findings = findings;
+            Ok((session, created))
         }
+        Err(e) => Err(Box::new(AttemptError {
+            set_id: Some(session.set_id()).filter(|id| !id.is_nil()),
+            kind: e.kind,
+            findings,
+            cleanup: session.teardown(),
+        })),
     }
 }
 
+/// Collects one phase's statuses and accepted findings, the latter also when a fatal finding
+/// ends the attempt.
 fn apply_status(
     policy: &WriterPolicy,
     phase: Phase,
@@ -141,13 +134,13 @@ fn apply_status(
     if let StatusReport::Collected(list) = report {
         writers.extend(list);
     }
+    warnings.extend(verdict.warnings);
     if !verdict.fatal.is_empty() {
         return Err(Error::new(ErrorKind::Writers {
             phase,
             findings: verdict.fatal,
         }));
     }
-    warnings.extend(verdict.warnings);
     Ok(())
 }
 
@@ -157,6 +150,7 @@ fn steps(
     drives: &[SourceRoot],
     opts: &SnapshotOptions,
     budget: &Budget,
+    findings: &mut Vec<WriterFinding>,
 ) -> Result<Created, Error> {
     // Establish the required writer inventory before planning volumes.
     let inventory = session.inventory(budget)?;
@@ -172,7 +166,7 @@ fn steps(
             findings: verdict.fatal,
         }));
     }
-    let mut writer_warnings = verdict.warnings;
+    findings.extend(verdict.warnings);
 
     // Plan mount traversal and probe volume support before starting a set.
     let plan = plan::plan(sources, &mut LiveTopology { session, budget }).map_err(|e| match e {
@@ -212,7 +206,7 @@ fn steps(
         &inventory,
         report,
         &mut writers,
-        &mut writer_warnings,
+        findings,
     )?;
 
     session.create_shadows(budget)?;
@@ -224,7 +218,7 @@ fn steps(
         &inventory,
         report,
         &mut writers,
-        &mut writer_warnings,
+        findings,
     )?;
 
     // Read properties for the map. Teardown also uses the IDs to verify absence.
@@ -251,7 +245,7 @@ fn steps(
     }
     // A drive must lead to the same directory in the shadow, like a root, but only its
     // ancestors' metadata depends on it.
-    let mut warnings = Vec::new();
+    let mut drive_warnings = Vec::new();
     let mut verified = Vec::new();
     for drive in drives {
         let Some(volume) = plan.captured(&drive.volume) else {
@@ -259,30 +253,30 @@ fn steps(
         };
         match volume::verify_root(drive, &devices[volume], opts.below_partly_present(), budget) {
             Ok(()) => verified.push(drive.clone()),
-            Err(e) => warnings.push(plan::drive_warning(&drive.original, &e.to_string())),
+            Err(e) => drive_warnings.push(plan::drive_warning(&drive.original, e.to_string())),
         }
     }
     let map = ShadowMap::from_plan(&plan, &verified, |i| std::mem::take(&mut devices[i]));
 
-    let unverified = crate::writer::warned_instances(&writer_warnings);
+    let unverified = crate::writer::warned_instances(findings);
     // A failed phase leaves even writers first seen in the other phase unverified.
-    let unavailable = writer_warnings
+    let unavailable = findings
         .iter()
         .any(|finding| matches!(finding, WriterFinding::StatusUnavailable { .. }));
     for w in &mut writers {
         w.consistency_unverified = unavailable || unverified.contains(&w.identity.instance_id);
     }
     budget.finish_create()?;
+    let set_id = session.set_id();
     Ok(Created {
-        set_id: guid(&session.set_id()),
+        set_id,
         snapshots,
         map,
         inventory,
         writers,
-        writer_warnings,
-        warnings,
-        attempts: 1,
-        prior_failures: Vec::new(),
+        findings: Vec::new(),
+        drive_warnings,
+        history: CreateHistory::default(),
     })
 }
 
@@ -306,7 +300,7 @@ mod tests {
             required: Vec::new(),
             others: OtherWriters::Warn,
         });
-        let (com, warning) = ComGuard::init()?;
+        let com = ComGuard::init()?;
         let budget = Budget::until(Instant::now() + Duration::from_mins(10));
         let mut first_failure = None;
         let (session, created) = create(
@@ -314,7 +308,6 @@ mod tests {
             &[root],
             &opts,
             budget,
-            warning.into_iter().collect(),
             Some(&mut |attempt| {
                 let Some((id, failed_at)) = first_failure else {
                     first_failure = Some((attempt.snapshot_ids()[0], Instant::now()));
@@ -337,9 +330,11 @@ mod tests {
         )?;
         let cleanup = session.teardown();
         assert!(cleanup.is_empty(), "{cleanup:?}");
-        assert_eq!(created.attempts, 2);
-        let [prior] = created.prior_failures.as_slice() else {
-            panic!("expected one prior failure: {:?}", created.prior_failures);
+        let [prior] = created.history.prior_failures.as_slice() else {
+            panic!(
+                "expected one prior failure: {:?}",
+                created.history.prior_failures
+            );
         };
         assert!(prior.cleanup.is_empty(), "{:?}", prior.cleanup);
         assert!(matches!(

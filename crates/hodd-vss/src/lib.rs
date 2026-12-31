@@ -42,6 +42,9 @@ pub mod path;
 // Planning is driven by the Windows requester; on other targets only its tests use it.
 #[cfg(any(windows, test))]
 mod plan;
+// Only the Windows requester has a worker to reply; on other targets only its tests use it.
+#[cfg(any(windows, test))]
+mod reply;
 // The retry loop is driven by the Windows requester; on other targets only its tests use it.
 #[cfg(any(windows, test))]
 mod retry;
@@ -54,10 +57,15 @@ pub mod fault;
 #[cfg(windows)]
 mod win;
 
-pub use error::{CleanupIssue, Error, ErrorKind, HResult};
+pub use error::{
+    AttemptError, CleanupIssue, CleanupStep, CreateCause, CreateError, CreateHistory, Error,
+    ErrorKind, HResult,
+};
 pub use types::*;
 pub use writer::{OtherWriters, WriterFinding, WriterPolicy, WriterSelector};
 
 // The requester and its in-flight create and release handles.
+#[cfg(windows)]
+pub use reply::LogUnread;
 #[cfg(windows)]
 pub use win::{Creating, Finishing, SnapshotSet, probe_ancestor};

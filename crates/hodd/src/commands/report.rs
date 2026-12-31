@@ -7,13 +7,13 @@ use std::time::Duration;
 use anyhow::Result;
 use hodd_repo::repofile::SnapshotFile;
 use hodd_source::ExcludeSet;
+use hodd_vss::Created;
 
 use crate::config::Config;
 use crate::exit::Exit;
-use crate::protocol::ResolverSpec;
 use crate::status::Status;
 use crate::supervisor::task_time_limit_minutes;
-use crate::vss::{Created, Failure, Release};
+use crate::vss::{Failure, Release};
 
 fn json<W: Write, T: serde::Serialize + ?Sized>(out: &mut W, value: &T) -> Result<()> {
     let text = serde_json::to_string_pretty(value)?;
@@ -249,31 +249,28 @@ pub(super) fn check_config(
 pub(super) fn vss_created(c: &Created) -> io::Result<()> {
     let mut out = io::stdout().lock();
     writeln!(out, "created     {}", c.label())?;
-    match &c.resolver {
-        ResolverSpec::Shadow { map } => {
-            for (root, volume, device) in map.mappings() {
-                writeln!(out, "shadow map  {root} -> {volume} -> {device}")?;
-            }
-        }
-        ResolverSpec::Live => writeln!(out, "resolver    live files")?,
+    for (root, volume, device) in c.map.mappings() {
+        writeln!(out, "shadow map  {root} -> {volume} -> {device}")?;
     }
     for w in &c.writers {
         writeln!(
             out,
             "writer      {:<40} {:<28} {}{}",
-            w.name,
-            w.state,
-            w.phase.as_deref().unwrap_or(""),
-            w.failure
-                .as_deref()
-                .map(|f| format!(" failure {f}"))
-                .unwrap_or_default()
+            w.identity.name,
+            // Padding applies to text, not to these Display impls.
+            w.state.to_string(),
+            w.phase,
+            if w.failure.is_ok() {
+                String::new()
+            } else {
+                format!(" failure {}", w.failure)
+            }
         )?;
     }
     for f in &c.findings {
         writeln!(out, "finding     {f}")?;
     }
-    for w in &c.warnings {
+    for w in c.details() {
         writeln!(out, "warning     {w}")?;
     }
     Ok(())
@@ -281,10 +278,13 @@ pub(super) fn vss_created(c: &Created) -> io::Result<()> {
 
 pub(super) fn vss_failure(failure: &Failure) {
     // Keep the findings and the failure together on stderr when stdout is redirected.
-    for finding in &failure.findings {
+    for finding in failure.findings() {
         log::error!("finding: {finding}");
     }
-    log::error!("VSS snapshot set failed: {}", failure.message);
+    log::error!("VSS snapshot set failed: {failure}");
+    for detail in failure.details() {
+        log::error!("{detail}");
+    }
 }
 
 #[expect(
@@ -294,15 +294,15 @@ pub(super) fn vss_failure(failure: &Failure) {
 pub(super) fn vss_release(release: Release, label: &str, timeout: Duration) -> Result<Exit> {
     let mut out = io::stdout().lock();
     match release {
-        Release::Aborted(f) if f.ok => {
-            writeln!(out, "aborted     ok ({label})")?;
-            Ok(Exit::Ok)
-        }
-        Release::Aborted(f) | Release::Completed(f) => {
-            for message in &f.messages {
+        Release::Finished(f) => {
+            for message in f.messages() {
                 writeln!(out, "cleanup     {label}: {message}")?;
             }
-            Ok(Exit::Fatal)
+            if !f.ok() {
+                return Ok(Exit::Fatal);
+            }
+            writeln!(out, "aborted     ok ({label})")?;
+            Ok(Exit::Ok)
         }
         Release::Unfinished { cutoff, .. } => {
             writeln!(

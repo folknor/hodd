@@ -699,11 +699,12 @@ fn shadow_walk_crosses_two_volume_mounts() -> anyhow::Result<()> {
         others: OtherWriters::Warn,
     });
     let set = SnapshotSet::for_paths(&[root], &options, None)?;
-    let root_shadow = Resolver::root(set.map(), root).context("no shadow for the fixture root")?;
+    let root_shadow =
+        Resolver::root(&set.created().map, root).context("no shadow for the fixture root")?;
     // Mount points are read in the shadow, as the walk meets them.
     let mounted = |folder: &Path| -> anyhow::Result<PathBuf> {
         let target = fs::read_link(folder)?;
-        Resolver::mounted_volume(set.map(), &target)
+        Resolver::mounted_volume(&set.created().map, &target)
             .with_context(|| format!("{} is not captured", target.display()))
     };
     let first_shadow = mounted(&root_shadow.join("v1"))?;
@@ -711,14 +712,19 @@ fn shadow_walk_crosses_two_volume_mounts() -> anyhow::Result<()> {
     assert_ne!(first_shadow, second_shadow);
     for device in [&first_shadow, &second_shadow] {
         assert!(
-            set.snapshots()
+            set.created()
+                .snapshots
                 .iter()
                 .any(|snapshot| &snapshot.device == device)
         );
         assert!(!root_shadow.starts_with(device));
     }
 
-    let (entries, _) = collect(roots.clone(), set.map().clone(), &ExcludeRules::default())?;
+    let (entries, _) = collect(
+        roots.clone(),
+        set.created().map.clone(),
+        &ExcludeRules::default(),
+    )?;
 
     assert!(entries.iter().all(|entry| entry.path.starts_with(root)));
     for path in [&first, &second] {
@@ -741,7 +747,8 @@ fn shadow_walk_crosses_two_volume_mounts() -> anyhow::Result<()> {
     loop {
         match pending.wait(std::time::Duration::from_secs(600)) {
             Ok(result) => {
-                result??;
+                let issues = result?;
+                ensure!(issues.is_empty(), "{issues:?}");
                 return Ok(());
             }
             Err(still) => pending = still,

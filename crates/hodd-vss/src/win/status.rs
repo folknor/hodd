@@ -4,7 +4,7 @@ use windows_core::{BSTR, GUID, HRESULT};
 
 use super::com::{Budget, hres, run_async};
 use super::sys::*;
-use crate::error::{Error, ErrorKind};
+use crate::error::{Error, ErrorKind, set_label};
 use crate::types::{Guid, Phase, StatusReport, WriterIdentity, WriterState, WriterStatus};
 
 // Reserve for a typical writer set, then grow only as VSS returns actual rows.
@@ -19,28 +19,38 @@ pub(crate) fn guid(g: &GUID) -> Guid {
     }
 }
 
-/// Runs `f` and then always calls `free` (records failures of `free` only in the log).
+/// Runs `f` and then always calls `free`. A failure of `free` is only logged, not a
+/// [`crate::CleanupIssue`]: it leaves nothing on the host, since the memory and whatever
+/// requester state goes with it end with the requester, and a later gather it breaks reports
+/// its own error. As a cleanup issue it would call a finished release a failed one.
 fn with_free<T>(
     c: &IVssBackupComponents,
     op: &'static str,
+    context: &str,
     free: unsafe fn(&IVssBackupComponents) -> HRESULT,
     f: impl FnOnce() -> Result<T, Error>,
 ) -> Result<T, Error> {
-    struct Free<'a>(
-        &'a IVssBackupComponents,
-        &'static str,
-        unsafe fn(&IVssBackupComponents) -> HRESULT,
-    );
+    struct Free<'a> {
+        components: &'a IVssBackupComponents,
+        op: &'static str,
+        context: &'a str,
+        free: unsafe fn(&IVssBackupComponents) -> HRESULT,
+    }
     impl Drop for Free<'_> {
         fn drop(&mut self) {
             // SAFETY: live interface; the free call is valid after a successful gather.
-            let hr = unsafe { (self.2)(self.0) };
+            let hr = unsafe { (self.free)(self.components) };
             if hr.is_err() {
-                log::warn!("{} failed: {}", self.1, hres(hr));
+                log::warn!("{} failed {}: {}", self.op, self.context, hres(hr));
             }
         }
     }
-    let _free = Free(c, op, free);
+    let _free = Free {
+        components: c,
+        op,
+        context,
+        free,
+    };
     f()
 }
 
@@ -58,6 +68,7 @@ pub(crate) fn inventory(
     with_free(
         c,
         "FreeWriterMetadata",
+        "after the writer inventory",
         IVssBackupComponents::FreeWriterMetadata,
         || {
             let mut count = 0u32;
@@ -101,8 +112,9 @@ pub(crate) fn check_status(
     c: &IVssBackupComponents,
     budget: &Budget,
     phase: Phase,
+    set_id: Guid,
 ) -> StatusReport {
-    match gather(c, budget, phase) {
+    match gather(c, budget, phase, set_id) {
         Ok(list) => StatusReport::Collected(list),
         Err(e) => StatusReport::Unavailable(e),
     }
@@ -112,6 +124,7 @@ fn gather(
     c: &IVssBackupComponents,
     budget: &Budget,
     phase: Phase,
+    set_id: Guid,
 ) -> Result<Vec<WriterStatus>, Error> {
     // SAFETY: live interface, valid out pointer.
     run_async(budget, "GatherWriterStatus", |p| unsafe {
@@ -121,6 +134,7 @@ fn gather(
     with_free(
         c,
         "FreeWriterStatus",
+        &format!("after the {phase} check of {}", set_label(set_id)),
         IVssBackupComponents::FreeWriterStatus,
         || {
             let mut count = 0u32;

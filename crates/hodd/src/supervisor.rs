@@ -40,7 +40,7 @@ use crate::run_id::RunId;
 use crate::state::StateDir;
 use crate::status::limits::{MESSAGE_BYTES, bounded, shorten};
 use crate::status::{self, Cleanup, Commit, LastSuccess, Status, Vss, VssRelease, WriterStatus};
-use crate::vss::{self, Finish, Release, ShadowSet, Start};
+use crate::vss::{self, Finish, Finished, Release, ShadowSet, Start};
 
 use diagnostics::{Diagnostics, RepositoryWarnings};
 
@@ -1406,44 +1406,50 @@ impl Run<'_> {
                 Ok(ResolverSpec::Live)
             }
             // The run's own bounds cut the create, whatever the VSS mode.
-            Start::Fallback(f) | Start::Failed(f) if f.cutoff == Some(Cutoff::Close) => {
-                self.writer_findings.extend(f.findings);
-                Err(self.interrupted())
-            }
-            Start::Fallback(f) | Start::Failed(f) if f.cutoff.is_some() => {
-                self.writer_findings.extend(f.findings);
-                Err(self.deadline_before("the end of the VSS create"))
+            Start::Fallback(f) | Start::Failed(f) if let vss::Failure::Cut { cutoff, .. } = f => {
+                self.vss_failure_details(&f);
+                Err(match cutoff {
+                    Cutoff::Close => self.interrupted(),
+                    _ => self.deadline_before("the end of the VSS create"),
+                })
             }
             Start::Fallback(f) => {
                 self.vss = Vss::Fallback;
-                self.writer_findings.extend(f.findings);
-                self.diagnostics.warn(format!(
-                    "VSS snapshot set failed, reading live files: {}",
-                    f.message
-                ));
+                self.diagnostics
+                    .warn(format!("VSS snapshot set failed, reading live files: {f}"));
+                self.vss_failure_details(&f);
                 Ok(ResolverSpec::Live)
             }
             Start::Failed(f) => {
                 self.vss_release = Some(VssRelease::Failed);
-                self.writer_findings.extend(f.findings);
                 self.diagnostics
-                    .error(format!("VSS snapshot set failed: {}", f.message));
+                    .error(format!("VSS snapshot set failed: {f}"));
+                self.vss_failure_details(&f);
                 Err(Exit::VssFailed)
             }
             Start::Shadow(set) => {
                 let c = set.created();
                 self.vss = Vss::Used;
-                self.writers.extend(c.writers.iter().cloned());
-                self.writer_findings.extend(c.findings.iter().cloned());
+                self.writers.extend(c.writers.iter().map(Into::into));
+                self.writer_findings
+                    .extend(c.findings.iter().map(ToString::to_string));
                 let label = c.label();
-                for warning in &c.warnings {
+                for warning in c.details() {
                     self.diagnostics.warn(format!("{label}: {warning}"));
                 }
-                let resolver = c.resolver.clone();
-                log::info!("{label} created");
+                let resolver = set.resolver();
                 self.vss_set = Some(set);
                 Ok(resolver)
             }
+        }
+    }
+
+    /// Records what a failed create reported besides its cause.
+    fn vss_failure_details(&mut self, failure: &vss::Failure) {
+        self.writer_findings
+            .extend(failure.findings().iter().map(ToString::to_string));
+        for detail in failure.details() {
+            self.diagnostics.warn(format!("VSS create: {detail}"));
         }
     }
 
@@ -1497,18 +1503,23 @@ impl Run<'_> {
             Finish::Abort
         };
         match vss::release(set, finish, wait) {
-            Release::Completed(f) | Release::Aborted(f) => {
-                self.vss_release = Some(match (committed, f.notified) {
-                    (true, true) => VssRelease::Completed,
-                    (true, false) => VssRelease::CompleteUnconfirmed,
-                    (false, _) => VssRelease::Aborted,
+            Release::Finished(f) => {
+                self.vss_release = Some(match &f {
+                    Finished::Completed(c) if c.notify.is_ok() => VssRelease::Completed,
+                    Finished::Completed(_) => VssRelease::CompleteUnconfirmed,
+                    Finished::Aborted(_) => VssRelease::Aborted,
+                    // Nobody can say that either call was made.
+                    Finished::Lost(_) => VssRelease::Unfinished,
                 });
-                self.writers.extend(f.writers);
-                if !f.ok {
-                    self.cleanup = self.cleanup.max(Cleanup::Warnings);
-                    for message in f.messages {
-                        self.diagnostics.warn(format!("{label}: {message}"));
-                    }
+                self.cleanup = self.cleanup.max(match &f {
+                    Finished::Lost(_) => Cleanup::VssUnfinished,
+                    _ if f.ok() => Cleanup::Ok,
+                    _ => Cleanup::Warnings,
+                });
+                self.writers.extend(f.writers().iter().map(Into::into));
+                // Also for a release that is ok: the writers' status may be unknown.
+                for message in f.messages() {
+                    self.diagnostics.warn(format!("{label}: {message}"));
                 }
             }
             Release::Unfinished { completing, cutoff } => {

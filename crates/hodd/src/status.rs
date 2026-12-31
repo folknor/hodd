@@ -157,6 +157,20 @@ pub struct WriterStatus {
     pub consistency_unverified: bool,
 }
 
+/// `state` and `phase` are text here and enums in hodd-vss. hodd only shows them, and a strict
+/// read of an enum would refuse a whole report over one unknown spelling.
+impl From<&hodd_vss::WriterStatus> for WriterStatus {
+    fn from(s: &hodd_vss::WriterStatus) -> Self {
+        Self {
+            name: s.identity.name.clone(),
+            state: s.state.to_string(),
+            phase: Some(s.phase.to_string()),
+            failure: (!s.failure.is_ok()).then(|| s.failure.to_string()),
+            consistency_unverified: s.consistency_unverified,
+        }
+    }
+}
+
 /// The newest complete backup not known to be gone: a run that lists the whole repository
 /// passes over those whose snapshot it no longer holds. What was forgotten since the last
 /// such run is not known here.
@@ -426,6 +440,48 @@ mod tests {
             Cleanup::WorkerStuck,
         ] {
             assert_eq!(serde_json::to_value(value)?, value.to_string());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn writer_state_names_in_status_json() -> Result<()> {
+        use hodd_vss::{Guid, Phase, WriterState::*};
+
+        let cases = [
+            (Unknown, "unknown"),
+            (Stable, "stable"),
+            (WaitingForFreeze, "waiting-for-freeze"),
+            (WaitingForThaw, "waiting-for-thaw"),
+            (WaitingForPostSnapshot, "waiting-for-post-snapshot"),
+            (WaitingForBackupComplete, "waiting-for-backup-complete"),
+            (FailedAtIdentify, "failed-at-identify"),
+            (FailedAtPrepareBackup, "failed-at-prepare-backup"),
+            (FailedAtPrepareSnapshot, "failed-at-prepare-snapshot"),
+            (FailedAtFreeze, "failed-at-freeze"),
+            (FailedAtThaw, "failed-at-thaw"),
+            (FailedAtPostSnapshot, "failed-at-post-snapshot"),
+            (FailedAtBackupComplete, "failed-at-backup-complete"),
+            (FailedAtPreRestore, "failed-at-pre-restore"),
+            (FailedAtPostRestore, "failed-at-post-restore"),
+            (FailedAtBackupShutdown, "failed-at-backup-shutdown"),
+            (Other(42), "other(42)"),
+            (Other(-1), "other(-1)"),
+        ];
+        for (state, name) in cases {
+            let status = WriterStatus::from(&hodd_vss::WriterStatus {
+                phase: Phase::Snapshot,
+                identity: hodd_vss::WriterIdentity {
+                    instance_id: Guid::NIL,
+                    class_id: Guid::NIL,
+                    name: "Test Writer".into(),
+                },
+                state,
+                raw_state: 0,
+                failure: hodd_vss::HResult::S_OK,
+                consistency_unverified: false,
+            });
+            assert_eq!(serde_json::to_value(status)?["state"], name);
         }
         Ok(())
     }

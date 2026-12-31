@@ -4,6 +4,8 @@
 //! nested mounts are found by walking the child's own topology.
 
 use crate::path::{BACKSLASH, ParsedPath};
+#[cfg(any(windows, test))]
+use crate::types::DriveWarning;
 
 /// A parsed source root and its handle-derived location on the live volume.
 #[derive(Debug, Clone)]
@@ -25,7 +27,7 @@ pub(crate) struct SourceRoot {
 pub(crate) fn stable_drives<E: std::fmt::Display>(
     before: Vec<(ParsedPath, Result<SourceRoot, E>)>,
     mut again: impl FnMut(&ParsedPath) -> Result<SourceRoot, E>,
-) -> (Vec<SourceRoot>, Vec<String>) {
+) -> (Vec<SourceRoot>, Vec<DriveWarning>) {
     let mut drives = Vec::new();
     let mut warnings = Vec::new();
     for (path, found) in before {
@@ -37,18 +39,17 @@ pub(crate) fn stable_drives<E: std::fmt::Display>(
             (Ok(_), Ok(_)) => "it changed while the backup roots were looked up".to_owned(),
             (Err(e), _) | (_, Err(e)) => e.to_string(),
         };
-        warnings.push(drive_warning(&path, &why));
+        warnings.push(drive_warning(&path, why));
     }
     (drives, warnings)
 }
 
-/// The status warning for a drive whose directories above the roots will not be read.
 #[cfg(any(windows, test))]
-pub(crate) fn drive_warning(path: &ParsedPath, why: &str) -> String {
-    format!(
-        "directories above the backup roots on {} are recorded without their metadata: {why}",
-        String::from_utf16_lossy(&path.drive_root())
-    )
+pub(crate) fn drive_warning(path: &ParsedPath, why: String) -> DriveWarning {
+    DriveWarning {
+        drive: String::from_utf16_lossy(&path.drive_root()),
+        why,
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -421,7 +422,7 @@ pub(crate) mod tests {
             (r"G:\", "gone after"),
         ]) {
             assert!(
-                warning.contains(drive) && warning.contains(why),
+                warning.drive == drive && warning.why.contains(why),
                 "{warning}"
             );
         }

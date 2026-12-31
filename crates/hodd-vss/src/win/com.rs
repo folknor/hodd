@@ -9,7 +9,7 @@ use windows_core::HRESULT;
 
 use super::sys::*;
 use super::volume::win32_error;
-use crate::error::{Error, ErrorKind, HResult};
+use crate::error::{COM_SECURITY_FIXED, Error, ErrorKind, HResult};
 use crate::types::CancelResult;
 
 pub(crate) fn hres(hr: HRESULT) -> HResult {
@@ -34,18 +34,24 @@ pub(crate) fn check(op: &'static str, hr: HRESULT) -> Result<(), Error> {
 /// COM initialized on this thread, with the process security set. Balances a successful
 /// `CoInitializeEx` (`S_OK` or `S_FALSE`), so it must stay on its thread, and every interface
 /// must be released before it drops: whatever owns an interface borrows the guard.
-pub(crate) struct ComGuard(PhantomData<*const ()>);
+pub(crate) struct ComGuard {
+    /// The process had already fixed a security policy.
+    pub security_fixed: bool,
+    _thread: PhantomData<*const ()>,
+}
 
 impl ComGuard {
-    /// Also returns a warning when the process had already fixed a security policy.
-    pub fn init() -> Result<(Self, Option<String>), Error> {
+    pub fn init() -> Result<Self, Error> {
         // SAFETY: plain FFI call on this thread; reserved pointer must be null.
         let hr =
             unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED.cast_unsigned()) };
         if hr == S_OK || hr == S_FALSE {
-            let guard = ComGuard(PhantomData);
-            let warning = security()?;
-            Ok((guard, warning))
+            let mut guard = ComGuard {
+                security_fixed: false,
+                _thread: PhantomData,
+            };
+            guard.security_fixed = security()?;
+            Ok(guard)
         } else {
             // RPC_E_CHANGED_MODE cannot happen on our fresh thread; any failure is an error.
             Err(com_err("CoInitializeEx", hr))
@@ -68,8 +74,10 @@ impl Drop for ComGuard {
 // apartment, which commands without VSS have no use for.
 static SECURITY: OnceLock<i32> = OnceLock::new();
 
-/// Initializes process-wide COM security for the local requester once.
-fn security() -> Result<Option<String>, Error> {
+/// Initializes process-wide COM security for the local requester once. True if the process
+/// had fixed it already. That is logged here as well as returned: a later call can hang until
+/// the process exits, and then nothing is returned.
+fn security() -> Result<bool, Error> {
     let hr = HRESULT(*SECURITY.get_or_init(|| {
         // SAFETY: all pointer arguments are null/None as documented; -1 lets COM
         // choose authentication services.
@@ -89,13 +97,10 @@ fn security() -> Result<Option<String>, Error> {
         .0
     }));
     if hr == S_OK {
-        Ok(None)
+        Ok(false)
     } else if hr == RPC_E_TOO_LATE {
-        Ok(Some(
-            "COM security already fixed by the process; policy unknown \
-             (writer callbacks may fail with access-denied events)"
-                .into(),
-        ))
+        log::warn!("{COM_SECURITY_FIXED}");
+        Ok(true)
     } else {
         Err(com_err("CoInitializeSecurity", hr))
     }
@@ -298,7 +303,7 @@ fn wait(a: &IVssAsync, op: &'static str, phase_deadline: Instant) -> WaitOutcome
         let mut after = HRESULT(0);
         // SAFETY: as above. Logged only; never changes the outcome.
         let q = unsafe { a.QueryStatus(&mut after, None) };
-        log::warn!(
+        log::debug!(
             "{op}: after Cancel, QueryStatus returned {}, status {}",
             hres(q),
             hres(after)

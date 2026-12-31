@@ -2,16 +2,14 @@
 
 use std::marker::PhantomData;
 
-use windows_core::{BOOL, BSTR, GUID, Interface};
+use windows_core::{BOOL, BSTR, GUID, HRESULT, Interface};
 
 use super::com::{Budget, ComGuard, WaitOutcome, check, com_err, hres, run_async};
 use super::status::{self, guid};
 use super::sys::*;
 use super::volume::{from_pwstr, lossy, nul_terminated};
-use crate::error::{CleanupIssue, Error, ErrorKind};
-use crate::types::{
-    CancelResult, Completion, DeletionOutcome, Phase, StatusReport, WriterIdentity,
-};
+use crate::error::{CleanupIssue, CleanupStep, Error, ErrorKind, set_label};
+use crate::types::{CancelResult, Completion, Guid, Phase, StatusReport, WriterIdentity};
 
 /// What explicit deletion still owes. A set that was never attempted, that VSS definitely did
 /// not create, or whose deletion already ran all owe nothing.
@@ -27,7 +25,10 @@ enum SetOwed {
 /// Owns the requester and records which cleanup it still owes: `AbortBackup`, and deletion of
 /// the snapshot set. The interface stays private, and every call that changes what is owed is
 /// a method here that also records the change. Each obligation is taken just before the call
-/// that settles it, so [`teardown`](Self::teardown) and `Drop` never repeat one.
+/// that settles it, so [`teardown`](Self::teardown) and `Drop` never repeat one. The outcome of
+/// each is logged with the set id when it is known, whoever is left to receive it: a failed
+/// attempt can wait out a retry backoff the process does not survive, and a dropped set has no
+/// caller at all.
 ///
 /// The caller owns the order of the backup sequence: one [`start_set`](Self::start_set), then
 /// one [`create_shadows`](Self::create_shadows). A second of either would overwrite what the
@@ -94,8 +95,9 @@ impl<'com> Session<'com> {
         })
     }
 
-    pub fn set_id(&self) -> GUID {
-        self.set_id
+    /// Nil before [`start_set`](Self::start_set).
+    pub fn set_id(&self) -> Guid {
+        guid(&self.set_id)
     }
 
     pub fn snapshot_ids(&self) -> &[GUID] {
@@ -107,7 +109,7 @@ impl<'com> Session<'com> {
     }
 
     pub fn check_status(&self, budget: &Budget, phase: Phase) -> StatusReport {
-        status::check_status(&self.components, budget, phase)
+        status::check_status(&self.components, budget, phase, self.set_id())
     }
 
     pub fn is_volume_supported(&self, volume: &[u16], budget: &Budget) -> Result<bool, Error> {
@@ -186,6 +188,10 @@ impl<'com> Session<'com> {
             } => SetOwed::Nothing,
             WaitOutcome::TimedOut { .. } | WaitOutcome::Ambiguous { .. } => SetOwed::Unresolved,
         };
+        // Before the checks that follow: they can stall until the process exits.
+        if self.set_owed == SetOwed::Created {
+            log::info!("{} created", self.label());
+        }
         outcome.into_result(OP)
     }
 
@@ -219,14 +225,13 @@ impl<'com> Session<'com> {
         } else {
             StatusReport::NotCollected
         };
-        let (deletion, issue) = self
-            .delete_set()
-            .unwrap_or((DeletionOutcome::Deleted { deleted: 0 }, None));
+        let (deleted, issue) = self.delete_set();
         cleanup.extend(issue);
         Completion {
+            set_id: self.set_id(),
             notify,
             writers,
-            deletion,
+            deleted,
             cleanup,
         }
     }
@@ -240,7 +245,7 @@ impl<'com> Session<'com> {
     fn settle(&mut self) -> Vec<CleanupIssue> {
         let mut issues = Vec::new();
         issues.extend(self.abort());
-        issues.extend(self.delete_set().and_then(|(_, issue)| issue));
+        issues.extend(self.delete_set().1);
         issues
     }
 
@@ -250,21 +255,35 @@ impl<'com> Session<'com> {
         }
         // SAFETY: live interface on its owning thread.
         let hr = unsafe { self.components.AbortBackup() };
-        hr.is_err().then(|| CleanupIssue {
-            op: "AbortBackup",
+        if hr.is_err() {
+            return Some(self.issue(CleanupStep::Abort, hr));
+        }
+        log::info!("{}: backup aborted", self.label());
+        None
+    }
+
+    fn label(&self) -> String {
+        set_label(self.set_id())
+    }
+
+    fn issue(&self, step: CleanupStep, hr: HRESULT) -> CleanupIssue {
+        let issue = CleanupIssue {
+            set_id: self.set_id(),
+            step,
             hr: hres(hr),
-            detail: None,
-        })
+        };
+        log::warn!("{issue}");
+        issue
     }
 
     /// Deletes the whole set explicitly so that leftover shadows are reported. VSS deletes
     /// sequentially and can stop at the first failure even with forced deletion. Keep the
-    /// count and first undeleted snapshot ID together with the HRESULT. `None` if no
-    /// deletion is owed.
-    fn delete_set(&mut self) -> Option<(DeletionOutcome, Option<CleanupIssue>)> {
+    /// count and first undeleted snapshot ID together with the HRESULT. Returns the count,
+    /// zero if no deletion is owed.
+    fn delete_set(&mut self) -> (i32, Option<CleanupIssue>) {
         let owed = std::mem::take(&mut self.set_owed);
         if owed == SetOwed::Nothing {
-            return None;
+            return (0, None);
         }
         let mut deleted = 0i32;
         let mut nondeleted = GUID::zeroed();
@@ -279,7 +298,8 @@ impl<'com> Session<'com> {
             )
         };
         if hr.is_ok() {
-            return Some((DeletionOutcome::Deleted { deleted }, None));
+            log::info!("{}: {deleted} shadow copies deleted", self.label());
+            return (deleted, None);
         }
         // Abort can leave the set absent. A set-wide error can also stop at the
         // first missing member, so verify every ID before accepting it. An
@@ -297,36 +317,26 @@ impl<'com> Session<'com> {
                 )
             })
         {
-            return Some((DeletionOutcome::Deleted { deleted }, None));
+            log::info!(
+                "{}: {deleted} shadow copies deleted, all verified absent",
+                self.label()
+            );
+            return (deleted, None);
         }
-        let hr = hres(hr);
         let first = guid(&nondeleted);
-        let first_undeleted = (!first.is_nil()).then_some(first);
-        let issue = CleanupIssue {
-            op: "DeleteSnapshots",
-            hr,
-            detail: Some(format!(
-                "deleted {deleted}; first undeleted {}",
-                first_undeleted.map_or_else(|| "unknown".into(), |g| g.to_string())
-            )),
+        let step = CleanupStep::Delete {
+            deleted,
+            first_undeleted: (!first.is_nil()).then_some(first),
         };
-        Some((
-            DeletionOutcome::Partial {
-                hr,
-                deleted,
-                first_undeleted,
-            },
-            Some(issue),
-        ))
+        (deleted, Some(self.issue(step, hr)))
     }
 }
 
 /// An unwind after starting the set still reaches abort, deletion and release.
 impl Drop for Session<'_> {
     fn drop(&mut self) {
-        for issue in self.settle() {
-            log::warn!("VSS cleanup: {issue}");
-        }
+        // Each outcome is logged where it is observed.
+        self.settle();
     }
 }
 

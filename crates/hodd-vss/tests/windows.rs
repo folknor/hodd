@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context;
 use hodd_vss::path::ShadowMap;
-use hodd_vss::{DeletionOutcome, OtherWriters, SnapshotOptions, SnapshotSet, WriterPolicy};
+use hodd_vss::{OtherWriters, SnapshotOptions, SnapshotSet, WriterPolicy};
 
 fn opts() -> SnapshotOptions {
     SnapshotOptions::new(WriterPolicy {
@@ -48,13 +48,22 @@ fn mounted_device(map: &ShadowMap, folder: &Path) -> anyhow::Result<PathBuf> {
 }
 
 /// Waits for a `complete` or `abort` to finish.
-fn finish<T>(mut pending: hodd_vss::Finishing<T>) -> Result<T, hodd_vss::Error> {
+fn finish<T: hodd_vss::LogUnread>(
+    mut pending: hodd_vss::Finishing<T>,
+) -> Result<T, hodd_vss::Error> {
     loop {
         match pending.wait(std::time::Duration::from_secs(600)) {
             Ok(result) => return result,
             Err(still) => pending = still,
         }
     }
+}
+
+/// Aborts `set` and requires a clean teardown.
+fn abort(set: SnapshotSet) -> anyhow::Result<()> {
+    let issues = finish(set.abort())?;
+    anyhow::ensure!(issues.is_empty(), "{issues:?}");
+    Ok(())
 }
 
 // Serialize VSS requests even when this binary is run with parallel test threads.
@@ -111,19 +120,19 @@ fn exclusive_file_reads_frozen_content() {
     let set = SnapshotSet::for_paths(&[root], &opts(), None).expect("create");
     held.write_all(b"-changed-after")
         .expect("write through the held handle");
-    let shadow = root_shadow(set.map(), root)
+    let shadow = root_shadow(&set.created().map, root)
         .expect("the root resolves")
         .join("locked.txt");
     assert_eq!(
         std::fs::read(&shadow).expect("read the shadow copy"),
         b"frozen"
     );
-    let n = i32::try_from(set.snapshots().len()).expect("snapshot count fits i32");
+    let n = i32::try_from(set.created().snapshots.len()).expect("snapshot count fits i32");
     let done =
         finish(set.complete(std::time::Instant::now() + std::time::Duration::from_secs(300)))
             .expect("the worker replies");
-    done.notify.expect("BackupComplete");
-    assert_eq!(done.deletion, DeletionOutcome::Deleted { deleted: n });
+    assert!(done.ok(), "{:?}", done.problems());
+    assert_eq!(done.deleted, n);
 }
 
 #[test]
@@ -134,7 +143,7 @@ fn inventory_has_valid_writer_identities() -> anyhow::Result<()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let fixture = Fixture::new()?;
     let set = SnapshotSet::for_paths(&[&fixture.0], &opts(), None)?;
-    let inventory = set.inventory();
+    let inventory = &set.created().inventory;
     assert!(!inventory.is_empty(), "no writer identities returned");
     let mut instances = HashSet::new();
     for writer in inventory {
@@ -149,7 +158,7 @@ fn inventory_has_valid_writer_identities() -> anyhow::Result<()> {
             "duplicate writer instance: {writer:?}"
         );
     }
-    finish(set.abort())??;
+    abort(set)?;
     Ok(())
 }
 
@@ -166,21 +175,22 @@ fn two_hop_mount_resolves_to_child_shadow() -> anyhow::Result<()> {
     let dir = PathBuf::from(dir);
     let expected = std::fs::read(dir.join(r"v1\v2\probe.txt"))?;
     let set = SnapshotSet::for_paths(&[&dir], &opts(), None)?;
-    let root_shadow = root_shadow(set.map(), &dir)?;
-    let first_device = mounted_device(set.map(), &root_shadow.join("v1"))?;
-    let second_device = mounted_device(set.map(), &first_device.join("v2"))?;
+    let root_shadow = root_shadow(&set.created().map, &dir)?;
+    let first_device = mounted_device(&set.created().map, &root_shadow.join("v1"))?;
+    let second_device = mounted_device(&set.created().map, &first_device.join("v2"))?;
     assert_ne!(first_device, second_device);
     for device in [&first_device, &second_device] {
-        assert!(set.snapshots().iter().any(|s| &s.device == device));
+        assert!(set.created().snapshots.iter().any(|s| &s.device == device));
         assert!(!root_shadow.starts_with(device));
     }
     assert!(
-        set.snapshots()
+        set.created()
+            .snapshots
             .iter()
             .any(|s| root_shadow.starts_with(&s.device))
     );
     assert_eq!(std::fs::read(second_device.join("probe.txt"))?, expected);
-    finish(set.abort())??;
+    abort(set)?;
     Ok(())
 }
 
@@ -197,8 +207,11 @@ fn failure_after_prepare_aborts() {
     let fixture = Fixture::new().expect("create an isolated VSS fixture");
     let err = SnapshotSet::for_paths(&[&fixture.0], &options, None).expect_err("injected");
     assert!(
-        matches!(&err.kind, hodd_vss::ErrorKind::Injected),
+        matches!(err.kind(), hodd_vss::ErrorKind::Injected),
         "expected injected failure, got {err:?}"
     );
-    assert!(err.cleanup.is_empty(), "{:?}", err.cleanup);
+    let hodd_vss::CreateCause::Attempt { failure, .. } = &err.cause else {
+        panic!("not a failed attempt: {err:?}");
+    };
+    assert!(failure.cleanup.is_empty(), "{:?}", failure.cleanup);
 }
