@@ -366,11 +366,10 @@ pub struct Summary {
     pub unrepaired_trees: u64,
 }
 
+/// What the archive did, known as soon as it is over.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WorkerResult {
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    pub snapshot_id: Option<String>,
+pub struct Counts {
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub parent_id: Option<String>,
     pub summary: Summary,
@@ -378,6 +377,16 @@ pub struct WorkerResult {
     pub errors: Vec<String>,
     /// Number of additional scan/read messages omitted from the sample.
     pub omitted_errors: u64,
+}
+
+/// The final report. It alone decides the quality.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerResult {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub snapshot_id: Option<String>,
+    /// As in [`Msg::Counts`], so that the verdict needs no other line.
+    pub counts: Counts,
     pub artifacts: Vec<ArtifactCheck>,
 }
 
@@ -401,8 +410,12 @@ pub enum Msg {
     RepositoryWarning {
         warning: hodd_repo::RepositoryWarning,
     },
-    /// The snapshot file has been saved. Sent before anything else that could fail.
+    /// The snapshot file has been saved. Sent before anything else that could fail, and kept
+    /// small for that.
     Committed { snapshot_id: String },
+    /// Sent before the artifact checks, which can hang on the repository: a worker stopped
+    /// during them has still reported what its snapshot holds.
+    Counts(Counts),
     /// Final report.
     Result(WorkerResult),
     /// The worker failed. A preceding commit report still stands.
@@ -434,8 +447,11 @@ mod tests {
         let message = "\u{0000}".repeat(MESSAGE_BYTES);
         let mut report = WorkerResult {
             snapshot_id: Some("a".repeat(64)),
-            parent_id: Some("b".repeat(64)),
-            errors: vec![message; MAX_FILE_ERRORS],
+            counts: Counts {
+                parent_id: Some("b".repeat(64)),
+                errors: vec![message; MAX_FILE_ERRORS],
+                ..Counts::default()
+            },
             ..WorkerResult::default()
         };
         assert!(serde_json::to_vec(&Msg::Result(report.clone()))?.len() <= RESULT_RESERVE);
@@ -663,6 +679,7 @@ mod tests {
                 warnings: vec!["w".into()],
                 last: true,
             },
+            Msg::Counts(Counts::default()),
             Msg::Result(WorkerResult::default()),
             Msg::Fatal {
                 message: "x".into(),
@@ -869,21 +886,23 @@ pub(crate) mod strict_tests {
     pub(crate) fn worker_result() -> WorkerResult {
         WorkerResult {
             snapshot_id: Some("snap".into()),
-            parent_id: None,
-            summary: Summary {
-                files_new: 1,
-                files_changed: 2,
-                files_unmodified: 3,
-                dirs_new: 4,
-                data_added: 5,
-                data_added_packed: 6,
-                total_files_processed: 7,
-                total_bytes_processed: 8,
-                error_count: 9,
-                unrepaired_trees: 0,
+            counts: Counts {
+                parent_id: None,
+                summary: Summary {
+                    files_new: 1,
+                    files_changed: 2,
+                    files_unmodified: 3,
+                    dirs_new: 4,
+                    data_added: 5,
+                    data_added_packed: 6,
+                    total_files_processed: 7,
+                    total_bytes_processed: 8,
+                    error_count: 9,
+                    unrepaired_trees: 0,
+                },
+                errors: vec!["e".into()],
+                omitted_errors: 1,
             },
-            errors: vec!["e".into()],
-            omitted_errors: 1,
             artifacts: vec![
                 ArtifactCheck {
                     path: "a".into(),
@@ -938,6 +957,7 @@ pub(crate) mod strict_tests {
                 warnings: vec!["w".into()],
                 last: true,
             },
+            Msg::Counts(worker_result().counts),
             Msg::Result(worker_result()),
             Msg::Fatal {
                 message: "x".into(),

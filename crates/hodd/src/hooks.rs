@@ -316,9 +316,12 @@ pub const KEPT_RUN_DIRS: usize = 30;
 /// Keeps the [`KEPT_RUN_DIRS`] run directories with the newest modification time, always
 /// including `current`'s when it exists, and removes the rest. Logs and manifests are
 /// disposable. Only real directories named by a run id are touched; a `runs` that is
-/// itself a link or junction is left alone. Best effort: failures are logged. A run that
-/// never reaches publication (a hard kill) does not prune, so the next one that does
-/// catches up.
+/// itself a link or junction is left alone. Best effort: failures are logged.
+///
+/// A run prunes at its start, so runs that all end in a console close or a kill keep no more
+/// than others. An interrupt stops it, since a removal can use up the time the status needs;
+/// what is left goes with a later run. So does the directory too many that is left when
+/// `current`'s is only made later, by a hook, because its log could not be.
 ///
 /// Ordered by directory time, not by the journal: compaction drops runs resolved as
 /// `not` or partial, so the journal cannot rank the failed runs whose hook logs an
@@ -343,7 +346,9 @@ pub fn prune_run_dirs(runs: &Path, current: &str) {
             return;
         }
     };
+    // A list cut short here removes nothing below: the interrupt stays recorded.
     let mut dirs: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .take_while(|_| !crate::interrupt::requested())
         .flatten()
         .filter(|e| {
             let name = e.file_name();
@@ -367,6 +372,9 @@ pub fn prune_run_dirs(runs: &Path, current: &str) {
     // but makes the cut the same for the same set of directories.
     dirs.sort_by(|a, b| b.cmp(a));
     for (_, path) in dirs.drain(keep..) {
+        if crate::interrupt::requested() {
+            return;
+        }
         if let Err(e) = std::fs::remove_dir_all(&path) {
             log::warn!("removing old run directory {}: {e}", path.display());
         }
@@ -1152,6 +1160,7 @@ printf '{"run_id":"%s","files":[{"path":"/s/x.bak","size":3}]}' "$HODD_RUN_ID" >
         for name in [
             seams::FAKE_VSS,
             seams::FAKE_VSS_LOG,
+            seams::FAKE_CONSOLE_CLOSE,
             "HODD_PASSWORD",
             "RESTIC_PASSWORD",
             "RUST_LOG",

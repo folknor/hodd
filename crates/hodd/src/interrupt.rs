@@ -7,7 +7,8 @@
 //! `always-after` hooks still run, bounded by `max-runtime` and any console close
 //! (`hooks::runs_on_interrupt`). A repeated Ctrl-C, Ctrl-Break, SIGINT or
 //! SIGTERM is a hard stop: the process ends without cleanup, with 130, and whatever is not
-//! yet published stays so.
+//! yet published stays so. Not once a console close is recorded: the process then ends within
+//! the grace anyway, and a hard stop would only cost the cleanup and the status.
 //!
 //! Windows: `SetConsoleCtrlHandler`. For close/logoff/shutdown events Windows ends the
 //! process when the handler returns (or after a few seconds), so the handler waits a bounded
@@ -28,10 +29,12 @@
 #![allow(unsafe_code)]
 
 use std::io;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(windows)]
-use std::sync::{Condvar, OnceLock};
+use std::sync::Condvar;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::platform;
@@ -39,12 +42,11 @@ use crate::platform;
 const IDLE: u64 = 0;
 const ACTIVE: u64 = 1;
 const REQUESTED: u64 = 2;
-/// This value plus the nanosecond offset from CLOSE_EPOCH encodes console close.
-#[cfg(windows)]
+/// This value plus the nanosecond offset from CLOSE_EPOCH encodes console close. Linux has no
+/// console close; there only [`close_on_sigterm`] records one.
 const CLOSING: u64 = 3;
 
 /// Windows allows a close event about five seconds before it ends the process.
-#[cfg(windows)]
 const CLOSE_GRACE: Duration = Duration::from_secs(4);
 /// Cooperative waits leave this part of the grace to the journal and status writes; only
 /// waits for the log go a little into it (`logging::delivery`). It is an
@@ -61,8 +63,9 @@ const _: () = assert!(CLOSE_LOG_END.as_nanos() < CLOSE_RESERVE.as_nanos());
 
 static STATE: AtomicU64 = AtomicU64::new(IDLE);
 static REGISTRATION: Mutex<Option<Registration>> = Mutex::new(None);
-#[cfg(windows)]
 static CLOSE_EPOCH: OnceLock<Instant> = OnceLock::new();
+#[cfg(target_os = "linux")]
+static CLOSE_ON_SIGTERM: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static COMPLETION: Mutex<()> = Mutex::new(());
 #[cfg(windows)]
@@ -77,14 +80,17 @@ const HARD_STOP: u8 = crate::exit::Exit::Interrupted.code();
 
 /// The instant by which cleanup waits must end after a console close.
 pub fn close_deadline() -> Option<Instant> {
-    #[cfg(windows)]
-    {
-        let offset = STATE.load(Ordering::SeqCst).checked_sub(CLOSING)?;
-        let epoch = *CLOSE_EPOCH.get()?;
-        Some(epoch + Duration::from_nanos(offset) + CLOSE_GRACE - CLOSE_RESERVE)
-    }
-    #[cfg(target_os = "linux")]
-    None
+    let offset = STATE.load(Ordering::SeqCst).checked_sub(CLOSING)?;
+    let epoch = *CLOSE_EPOCH.get()?;
+    Some(epoch + Duration::from_nanos(offset) + CLOSE_GRACE - CLOSE_RESERVE)
+}
+
+/// Test seam (`worker::seams`): SIGTERM records a console close, so that Linux runs what the
+/// supervisor does with one. Nothing ends the process there when the grace is over. Call it
+/// before [`install`].
+#[cfg(target_os = "linux")]
+pub fn close_on_sigterm() {
+    CLOSE_ON_SIGTERM.store(true, Ordering::SeqCst);
 }
 
 // Command dispatch owns one interruptible operation at a time.
@@ -97,7 +103,6 @@ pub fn install() -> bool {
         return true;
     }
     match platform::init_interrupt_wake().and_then(|()| {
-        #[cfg(windows)]
         CLOSE_EPOCH.get_or_init(Instant::now);
         // A callback can run as soon as its OS registration is visible. Publish
         // ACTIVE with the wake already available, including between the two
@@ -137,22 +142,52 @@ pub fn take() -> bool {
     previous >= REQUESTED
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Request {
     First,
     Repeat,
+    /// A console close is recorded, which this adds nothing to. An interrupt that comes
+    /// before the close's own handler has recorded it still counts as a repeat.
+    Closing,
     Inactive,
+}
+
+/// The state after an ordinary interrupt in `state`, and what the interrupt was.
+fn interrupted(state: u64) -> (u64, Request) {
+    match state {
+        IDLE => (IDLE, Request::Inactive),
+        ACTIVE => (REQUESTED, Request::First),
+        REQUESTED => (REQUESTED, Request::Repeat),
+        _ => (state, Request::Closing),
+    }
+}
+
+/// The state after a console close in `state`, where `closing` encodes the close. The first
+/// close sets the deadline.
+fn closed(state: u64, closing: u64) -> u64 {
+    match state {
+        IDLE => IDLE,
+        ACTIVE | REQUESTED => closing,
+        _ => state,
+    }
 }
 
 /// Records an ordinary interrupt. Lock-free, so safe in a signal handler.
 fn request() -> Request {
-    match STATE.try_update(Ordering::SeqCst, Ordering::SeqCst, |s| {
-        (s != IDLE).then_some(s.max(REQUESTED))
-    }) {
-        Ok(ACTIVE) => Request::First,
-        Ok(_) => Request::Repeat,
-        Err(_) => Request::Inactive,
-    }
+    let before = STATE.update(Ordering::SeqCst, Ordering::SeqCst, |s| interrupted(s).0);
+    interrupted(before).1
+}
+
+/// Records a console close and returns the state that now stands for it, or `None` outside an
+/// interruptible operation. Lock-free. `Instant::now` is a `clock_gettime` on Linux, where
+/// only the test seam comes here from a signal handler.
+fn record_close() -> Option<u64> {
+    let epoch = *CLOSE_EPOCH.get()?;
+    let offset = u64::try_from(epoch.elapsed().as_nanos()).unwrap_or(u64::MAX - CLOSING);
+    let closing = CLOSING + offset.min(u64::MAX - CLOSING);
+    let before = STATE.update(Ordering::SeqCst, Ordering::SeqCst, |s| closed(s, closing));
+    let after = closed(before, closing);
+    (after != IDLE).then_some(after)
 }
 
 #[cfg(target_os = "linux")]
@@ -161,7 +196,7 @@ struct Registration(Vec<(libc::c_int, libc::sigaction)>);
 #[cfg(target_os = "linux")]
 impl Registration {
     fn install() -> io::Result<Self> {
-        extern "C" fn on_signal(_sig: libc::c_int) {
+        extern "C" fn on_signal(sig: libc::c_int) {
             // A second SIGINT/SIGTERM (any mix) is a hard stop: without a recorded outcome
             // the journal entry stays `started` for the next run to reconcile. On Linux the
             // worker and hook leaders carry a parent-death SIGKILL (`prepare`), so they go
@@ -171,10 +206,16 @@ impl Registration {
             let errno = unsafe { libc::__errno_location() };
             // SAFETY: as above.
             let saved = unsafe { *errno };
-            match request() {
-                Request::First => platform::notify_interrupt(),
-                Request::Repeat => platform::end_process(HARD_STOP),
-                Request::Inactive => {}
+            if sig == libc::SIGTERM && CLOSE_ON_SIGTERM.load(Ordering::SeqCst) {
+                if record_close().is_some() {
+                    platform::notify_interrupt();
+                }
+            } else {
+                match request() {
+                    Request::First => platform::notify_interrupt(),
+                    Request::Repeat => platform::end_process(HARD_STOP),
+                    Request::Closing | Request::Inactive => {}
+                }
             }
             // SAFETY: restore this thread's errno.
             unsafe {
@@ -235,7 +276,8 @@ unsafe extern "system" fn on_console(kind: u32) -> windows_sys::core::BOOL {
         kind,
         CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
     ) {
-        // Ctrl-C/Break: the first is handled, a repeat ends the process.
+        // Ctrl-C/Break: the first is handled, a repeat ends the process, and one after a
+        // close is swallowed, since the default handler would end the process too.
         return match request() {
             Request::First => {
                 platform::notify_interrupt();
@@ -247,6 +289,7 @@ unsafe extern "system" fn on_console(kind: u32) -> windows_sys::core::BOOL {
                 // system's own exit code.
                 0
             }
+            Request::Closing => 1,
             Request::Inactive => 0,
         };
     }
@@ -256,24 +299,12 @@ unsafe extern "system" fn on_console(kind: u32) -> windows_sys::core::BOOL {
     let completion = COMPLETION
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let epoch = *CLOSE_EPOCH
-        .get()
-        .expect("initialized before console registration");
-    let offset = u64::try_from(epoch.elapsed().as_nanos()).unwrap_or(u64::MAX - CLOSING);
-    let closing = CLOSING + offset.min(u64::MAX - CLOSING);
-    let Ok(previous) = STATE.try_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
-        (state != IDLE).then_some(if state >= CLOSING { state } else { closing })
-    }) else {
+    let (Some(epoch), Some(published)) = (CLOSE_EPOCH.get(), record_close()) else {
         return 0;
-    };
-    let published = if previous >= CLOSING {
-        previous
-    } else {
-        closing
     };
     platform::notify_interrupt();
     // Windows ends the process when the handler returns or its own deadline expires.
-    let at = epoch + Duration::from_nanos(published - CLOSING);
+    let at = *epoch + Duration::from_nanos(published - CLOSING);
     let remaining = (at + CLOSE_GRACE).saturating_duration_since(Instant::now());
     drop(DONE.wait_timeout_while(completion, remaining, |_| {
         STATE.load(Ordering::SeqCst) == published
@@ -309,5 +340,32 @@ impl Drop for Registration {
                 io::Error::last_os_error()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CLOSE: u64 = CLOSING + 5;
+
+    #[test]
+    fn an_interrupt_after_a_close_is_no_hard_stop() {
+        assert_eq!(interrupted(IDLE), (IDLE, Request::Inactive));
+        assert_eq!(interrupted(ACTIVE), (REQUESTED, Request::First));
+        assert_eq!(interrupted(REQUESTED), (REQUESTED, Request::Repeat));
+        for before in [ACTIVE, REQUESTED] {
+            let closing = closed(before, CLOSE);
+            assert_eq!(closing, CLOSE);
+            assert_eq!(interrupted(closing), (CLOSE, Request::Closing));
+        }
+        assert_eq!(interrupted(CLOSING), (CLOSING, Request::Closing));
+    }
+
+    #[test]
+    fn the_first_close_sets_the_deadline() {
+        assert_eq!(closed(CLOSE, CLOSE + 1), CLOSE);
+        assert_eq!(closed(CLOSING, CLOSE), CLOSING);
+        assert_eq!(closed(IDLE, CLOSE), IDLE);
     }
 }

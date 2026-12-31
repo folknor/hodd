@@ -22,8 +22,10 @@ pub const FAKE_VSS: &str = "HODD_FAKE_VSS";
 /// File the fake VSS provider appends `create`, `create-failed`, `complete`, `abort` to.
 pub const FAKE_VSS_LOG: &str = "HODD_FAKE_VSS_LOG";
 /// Worker point to hang at (`before-read`, `before-started`, `after-started`,
-/// `after-committed`, `after-result`).
+/// `after-committed`, `after-counts`, `after-result`).
 pub const FAKE_WORKER_HANG: &str = "HODD_FAKE_WORKER_HANG";
+/// The signal the supervisor takes for a console close (`sigterm`).
+pub const FAKE_CONSOLE_CLOSE: &str = "HODD_FAKE_CONSOLE_CLOSE";
 /// File the hanging worker writes its PID to before it hangs.
 pub const FAKE_WORKER_MARKER: &str = "HODD_FAKE_WORKER_MARKER";
 /// File the worker writes the backup benchmark's report to.
@@ -54,6 +56,7 @@ pub enum HangPoint {
     BeforeStarted,
     AfterStarted,
     AfterCommitted,
+    AfterCounts,
     AfterResult,
 }
 
@@ -92,6 +95,8 @@ pub struct Seams {
     /// child inherits the worker seam variables (`hooks::worker_environment`).
     pub binary: Binary,
     pub vss: VssSeams,
+    /// SIGTERM stands for a console close, which Linux does not have.
+    pub close_on_sigterm: bool,
     pub worker: WorkerSeams,
 }
 
@@ -104,8 +109,7 @@ pub fn read(binary: Binary) -> Result<Seams, String> {
     if binary == Binary::Shipped {
         return Ok(Seams {
             binary,
-            vss: VssSeams::default(),
-            worker: WorkerSeams::default(),
+            ..Seams::default()
         });
     }
     let get = |name: &str| std::env::var_os(name);
@@ -117,9 +121,16 @@ pub fn read(binary: Binary) -> Result<Seams, String> {
             "{FAKE_VSS} is set, but the fake VSS provider does not exist on Windows"
         ));
     }
+    let close_on_sigterm = close_from(&get)?;
+    if cfg!(windows) && close_on_sigterm {
+        return Err(format!(
+            "{FAKE_CONSOLE_CLOSE} is set, but Windows has real console closes and no SIGTERM"
+        ));
+    }
     Ok(Seams {
         binary,
         vss,
+        close_on_sigterm,
         worker: worker_from(&get)?,
     })
 }
@@ -170,6 +181,10 @@ fn vss_from(get: Lookup) -> Result<VssSeams, String> {
     Ok(VssSeams { mode, log })
 }
 
+fn close_from(get: Lookup) -> Result<bool, String> {
+    Ok(keyword(get, FAKE_CONSOLE_CLOSE, &[("sigterm", ())])?.is_some())
+}
+
 fn worker_from(get: Lookup) -> Result<WorkerSeams, String> {
     let point = keyword(
         get,
@@ -179,6 +194,7 @@ fn worker_from(get: Lookup) -> Result<WorkerSeams, String> {
             ("before-started", HangPoint::BeforeStarted),
             ("after-started", HangPoint::AfterStarted),
             ("after-committed", HangPoint::AfterCommitted),
+            ("after-counts", HangPoint::AfterCounts),
             ("after-result", HangPoint::AfterResult),
         ],
     )?;
@@ -212,6 +228,7 @@ mod tests {
         assert_eq!(v.mode, None);
         let w = worker_from(&env(&[]))?;
         assert!(w.hang.is_none() && w.bench_report.is_none());
+        assert!(!close_from(&env(&[]))?);
         Ok(())
     }
 
@@ -223,12 +240,14 @@ mod tests {
             (FAKE_WORKER_HANG, ""),
             (FAKE_WORKER_HANG, "before-reed"),
             (BENCH_WORKER_REPORT, ""),
+            (FAKE_CONSOLE_CLOSE, ""),
+            (FAKE_CONSOLE_CLOSE, "sigint"),
         ] {
             let vars = [(name, value)];
-            let err = if name == FAKE_VSS {
-                vss_from(&env(&vars)).err()
-            } else {
-                worker_from(&env(&vars)).err()
+            let err = match name {
+                FAKE_VSS => vss_from(&env(&vars)).err(),
+                FAKE_CONSOLE_CLOSE => close_from(&env(&vars)).err(),
+                _ => worker_from(&env(&vars)).err(),
             };
             assert!(
                 err.as_deref().is_some_and(|e| e.contains(name)),
@@ -263,6 +282,7 @@ mod tests {
             Some((HangPoint::BeforeStarted, Some(PathBuf::from("/m"))))
         );
         assert_eq!(w.bench_report, Some(PathBuf::from("/r")));
+        assert!(close_from(&env(&[(FAKE_CONSOLE_CLOSE, "sigterm")]))?);
         Ok(())
     }
 }

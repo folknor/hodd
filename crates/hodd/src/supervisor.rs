@@ -5,11 +5,12 @@
 //! losing the ability to clean up and report. Ending the source iterator early would
 //! look like ordinary EOF to the archiver and could publish an incomplete tree as complete.
 //!
-//! Before starting the worker, bind the journal to the opened repository and reconcile
-//! outstanding runs. Run the before-snapshot hooks, then create VSS if configured. Leave
-//! cleanup time by stopping the worker at the soft deadline. Confirm its exit before
-//! releasing VSS, record the outcome in the journal, then run eligible after hooks and
-//! publish the final status.
+//! Before starting the worker, bind the journal to the opened repository, reconcile
+//! outstanding runs and do the upkeep of the state directory: the end of a run may be cut
+//! short, and what fails there can no longer reach the status. Run the before-snapshot hooks,
+//! then create VSS if configured. Leave cleanup time by stopping the worker at the soft
+//! deadline. Confirm its exit before releasing VSS, record the outcome in the journal, then
+//! run eligible after hooks and publish the final status.
 
 use std::collections::BTreeSet;
 use std::io::{self, BufRead, BufReader};
@@ -34,7 +35,7 @@ use crate::journal::{self, Entry, Journal, Quality, State, UnsupportedFormat};
 use crate::lock;
 use crate::platform::{ChildGone, ChildOutcome, ChildStop, OnInterrupt, Reap, Unconfirmed, Wake};
 use crate::protocol::tags::{ARTIFACT_CHECKS_TAG, HODD_TAG, MANIFEST_FAILURE_TAG, run_tag};
-use crate::protocol::{self, Artifact, FRAME_MAX, Job, Msg, ResolverSpec, WorkerResult};
+use crate::protocol::{self, Artifact, Counts, FRAME_MAX, Job, Msg, ResolverSpec, WorkerResult};
 use crate::run_id::RunId;
 use crate::state::StateDir;
 use crate::status::limits::{MESSAGE_BYTES, bounded, shorten};
@@ -168,6 +169,10 @@ pub struct Args {
     pub verbosity: u8,
     /// Read and checked at process start, so a bad seam refused the run before its lock.
     pub vss_seams: crate::worker::seams::VssSeams,
+    /// The seam that lets SIGTERM stand for a console close.
+    // Refused on Windows, which has real console closes.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub close_on_sigterm: bool,
     /// The running binary, which decides what environment the worker child inherits.
     /// No default: a driver run that lost it would start workers without their seams.
     pub binary: crate::Binary,
@@ -216,8 +221,9 @@ struct Run<'a> {
     quality: Option<Quality>,
     cleanup: Cleanup,
     snapshot_id: Option<String>,
-    parent_id: Option<String>,
     vss: Vss,
+    /// What the archive did, from the first message that says so.
+    counts: Option<Counts>,
     result: Option<WorkerResult>,
     /// The latest of the worker's counted warnings, and whether they are its final ones.
     worker_notes: (Vec<String>, bool),
@@ -228,15 +234,14 @@ struct Run<'a> {
     entries: Vec<Entry>,
     /// The unresolved runs this run's listing could not settle, each with the reason.
     undecided: Vec<(String, &'static str)>,
-    /// The history read and every append of this run succeeded, so compaction may run.
+    /// The history read and every append of this run succeeded, so compaction may run and
+    /// undecided runs may be closed.
     journal_intact: bool,
     /// The journal's repository bindings, as read with `entries` (normally none or one).
     repositories: Vec<String>,
     /// The history read succeeded with no unreadable line, so a journal without a
     /// binding really holds none (no damaged binding line was skipped).
     history_clean: bool,
-    /// Ids of the bound repository's snapshots, when the listing was complete.
-    listed_snapshots: Option<BTreeSet<String>>,
     /// Snapshot set held through worker exit confirmation.
     vss_set: Option<Box<dyn ShadowSet>>,
     vss_release: Option<VssRelease>,
@@ -596,6 +601,10 @@ pub fn backup(cfg: &Config, args: Args) -> Exit {
             );
         }
     };
+    #[cfg(target_os = "linux")]
+    if args.close_on_sigterm {
+        interrupt::close_on_sigterm();
+    }
     interrupt::install();
     let mut step_lost = false;
     let exit = backup_inner(cfg, args, &mut step_lost);
@@ -794,8 +803,8 @@ fn backup_inner(cfg: &Config, args: Args, step_lost: &mut bool) -> Exit {
         quality: None,
         cleanup: Cleanup::Ok,
         snapshot_id: None,
-        parent_id: None,
         vss: Vss::Off,
+        counts: None,
         result: None,
         worker_notes: Default::default(),
         diagnostics: Diagnostics::default(),
@@ -807,7 +816,6 @@ fn backup_inner(cfg: &Config, args: Args, step_lost: &mut bool) -> Exit {
         journal_intact: start_error.is_none(),
         repositories: history.repositories,
         history_clean,
-        listed_snapshots: None,
         vss_set: None,
         vss_release: None,
         writers: Vec::new(),
@@ -820,6 +828,8 @@ fn backup_inner(cfg: &Config, args: Args, step_lost: &mut bool) -> Exit {
     }
     run.diagnostics
         .journal_lines_omitted(history.omitted_warnings);
+    // For a refused run too: it has made a directory as well.
+    hooks::prune_run_dirs(&run.state.runs(), &run.run_id);
     if let Some(err) = start_error {
         run.diagnostics.error(err);
         return run.publish_status(Exit::Fatal, None);
@@ -1211,12 +1221,13 @@ impl Run<'_> {
                 None
             }
         };
+        let mut all_listed: Option<BTreeSet<String>> = None;
         if let Some(snaps) = &snaps {
             self.reconcile(snaps);
             if snaps.is_complete() {
                 let listed = snaps.snapshots.iter().map(hex_id).collect();
                 self.check_presence(&listed);
-                self.listed_snapshots = Some(listed);
+                all_listed = Some(listed);
             }
         }
         let parent = snaps
@@ -1233,6 +1244,10 @@ impl Run<'_> {
         match &parent {
             Some(p) => log::info!("parent snapshot {p}"),
             None => log::info!("no hodd parent: reading all files"),
+        }
+        if let Err(err) = self.compact_journal(all_listed.as_ref()) {
+            self.diagnostics.error(err);
+            return Exit::Fatal;
         }
 
         if interrupt::requested() {
@@ -1601,6 +1616,30 @@ impl Run<'_> {
                 *slot = e;
             }
         }
+    }
+
+    /// Compacts the journal if it has grown enough ([`Journal::compact`]). `listed` holds the
+    /// repository's snapshots if the listing was complete.
+    ///
+    /// A run that ends before its listing does not get here. It adds a line or two, and a
+    /// later run drops them, once a listing has settled those that need one.
+    ///
+    /// A failure is a warning if the journal is then confirmed durable all the same, and
+    /// otherwise ends the run, as it would have in [`Self::check_binding`].
+    fn compact_journal(&mut self, listed: Option<&BTreeSet<String>>) -> Result<(), String> {
+        if !self.journal_intact || interrupt::requested() {
+            return Ok(());
+        }
+        let Err(err) = self.journal.compact(listed, &self.run_id) else {
+            return Ok(());
+        };
+        self.diagnostics.notice(format!(
+            "compacting the journal failed; check the disk of the state directory: {err:#}"
+        ));
+        self.journal.confirm_binding().map_err(|err| {
+            self.journal_intact = false;
+            format!("confirming the journal after a failed compaction: {err:#}")
+        })
     }
 
     /// Closes the runs this run's listing could not settle, now that this run has committed a
@@ -2072,15 +2111,15 @@ impl Run<'_> {
     /// Takes over the worker's final result, sets the quality of a committed snapshot from
     /// it, and returns the exit it stands for.
     fn judge(&mut self, r: &WorkerResult) -> Exit {
-        self.parent_id.clone_from(&r.parent_id);
-        let unrepaired = r.summary.unrepaired_trees;
+        let summary = &r.counts.summary;
+        let unrepaired = summary.unrepaired_trees;
         if unrepaired > 0 {
             self.diagnostics.error(format!(
                 "{unrepaired} tree references could not be repaired (snapshot tag {})",
                 hodd_repo::UNREPAIRED_TREES_TAG
             ));
         }
-        let mut partial = self.manifest_failed || r.summary.error_count > 0 || unrepaired > 0;
+        let mut partial = self.manifest_failed || summary.error_count > 0 || unrepaired > 0;
         if self.args.dry_run {
             return if partial { Exit::Partial } else { Exit::Ok };
         }
@@ -2121,6 +2160,7 @@ impl Run<'_> {
                     self.commit = Commit::Committed;
                     self.snapshot_id = Some(snapshot_id);
                 }
+                Msg::Counts(counts) => self.counts = Some(counts),
                 Msg::Result(r) => {
                     // The result names the published snapshot too, so a lost `committed`
                     // line does not hide the commit.
@@ -2130,6 +2170,7 @@ impl Run<'_> {
                         self.commit = Commit::Committed;
                         self.snapshot_id = Some(id.clone());
                     }
+                    self.counts = Some(r.counts.clone());
                     self.result = Some(r);
                 }
                 // Recorded on receipt, so a stop that settles the exit still keeps the
@@ -2206,29 +2247,27 @@ impl Run<'_> {
     /// because then the exit is the only report left.
     ///
     /// If the second try works, status still warns: a state disk that fails a write needs
-    /// someone to look at it. The journal is then not rewritten in this run, so compaction
-    /// and closing undecided runs wait for the next one.
+    /// someone to look at it. Closing undecided runs then waits for the next one.
     ///
     /// In a closing console the second try comes after the status, which then reports the
-    /// first failure: a journal that stalls must not use up the time the status needs.
+    /// first failure: a journal that stalls must not use up the time the status needs. The
+    /// status is not written again if the second try works, for the same reason, so it says
+    /// that there is still one to come.
     fn publish(mut self, exit: Exit, unrecorded: Option<Unrecorded>) -> Exit {
         let mut late = None;
-        if let Some(Unrecorded { entry, mut error }) = unrecorded {
-            let failed = if interrupt::close_deadline().is_some() {
+        if let Some(Unrecorded { entry, error }) = unrecorded {
+            if interrupt::close_deadline().is_some() {
                 late = Some(entry);
-                true
-            } else if let Err(err) = self.journal.append(&entry) {
-                error = err;
-                true
+                self.diagnostics.error(format!(
+                    "the first try to write this run's outcome to the journal failed. Because the console is closing, the second comes after the status. If the outcome stays unresolved, a later run may have to look it up in the repository, and may not find it complete: {error:#}"
+                ));
+            } else if let Err(error) = self.journal.append(&entry) {
+                self.diagnostics.error(format!(
+                    "cannot confirm this run's outcome in the journal; a later run may have to look it up in the repository, and may not find it complete: {error:#}"
+                ));
             } else {
                 self.diagnostics.notice(format!(
                     "writing this run's outcome to the journal failed at first and worked on the second try; check the disk of the state directory: {error:#}"
-                ));
-                false
-            };
-            if failed {
-                self.diagnostics.error(format!(
-                    "cannot confirm this run's outcome in the journal; a later run may have to look it up in the repository, and may not find it complete: {error:#}"
                 ));
             }
         }
@@ -2255,9 +2294,10 @@ impl Run<'_> {
         });
         let (unresolved_runs, omitted_unresolved_runs) =
             unresolved_run_sample(&self.entries, &self.run_id);
-        let result = self.result.take().unwrap_or_default();
-        // Only failures before this point can reach status; later lines (housekeeping,
-        // the final record) are written after it.
+        // Zeros without a report: see `Status`.
+        let counts = self.counts.take().unwrap_or_default();
+        // Only failures before this point can reach status; later lines (the final record)
+        // are written after it.
         if let Some(loss) = crate::logging::loss() {
             self.diagnostics.notice(loss);
         }
@@ -2277,17 +2317,17 @@ impl Run<'_> {
         st.quality = self.quality;
         st.cleanup = self.cleanup;
         st.snapshot_id = self.snapshot_id;
-        st.parent_id = self.parent_id;
+        st.parent_id = counts.parent_id;
         st.vss = self.vss;
         st.vss_release = self.vss_release;
         st.writers = self.writers;
         st.writer_findings = self.writer_findings;
-        st.summary = result.summary;
+        st.summary = counts.summary;
         let mut tail = self
             .diagnostics
-            .write_status(&mut st, result.errors, result.omitted_errors);
+            .write_status(&mut st, counts.errors, counts.omitted_errors);
         st.hooks = self.hooks;
-        st.artifacts = result.artifacts;
+        st.artifacts = self.result.map(|r| r.artifacts).unwrap_or_default();
         st.unresolved_runs = unresolved_runs;
         st.omitted_unresolved_runs = omitted_unresolved_runs;
         st.last_success = last_success;
@@ -2298,7 +2338,10 @@ impl Run<'_> {
         // A failed status write leaves the run without its report. Log it as an error
         // and include it in the event even though it cannot reach the status file.
         let json = match status::write(&self.cfg.status_file(&self.state), &st) {
-            Ok(json) => self.cfg.event_log.then_some(Ok(json)),
+            Ok(json) => {
+                log::debug!("status written");
+                self.cfg.event_log.then_some(Ok(json))
+            }
             Err(err) => {
                 let message = format!("writing status: {err:#}");
                 log::error!("{message}");
@@ -2315,6 +2358,10 @@ impl Run<'_> {
                     .then(|| serde_json::to_string_pretty(&st))
             }
         };
+        // Before the event. If it stalls until Windows ends the process, the event is lost,
+        // which is the run's only report if the status write failed. But last_success and the
+        // parent of later backups build on this entry, and what a lookup in the repository
+        // finds instead can be less than the run knew.
         if let Some(entry) = late {
             match self.journal.append(entry) {
                 Ok(()) => log::info!("the outcome is in the journal after all"),
@@ -2337,23 +2384,6 @@ impl Run<'_> {
                     log::error!("serializing status for the event log: {err}");
                 }
             }
-        }
-        // Housekeeping after the outcome is published: it may be slow or fail, and
-        // neither changes how the run ended. Compaction failures are warnings in the
-        // log because the outcome has already been published. Journal temporary cleanup
-        // logs its own leftover removal failures and returns explicit discard failures.
-        // Not in a closing console, where Windows is about to end the process: the next run
-        // does it.
-        if self.journal_intact
-            && interrupt::close_deadline().is_none()
-            && let Err(err) = self
-                .journal
-                .compact(self.listed_snapshots.as_ref(), &self.run_id)
-        {
-            log::warn!("compacting the journal: {err:#}");
-        }
-        if interrupt::close_deadline().is_none() {
-            hooks::prune_run_dirs(&self.state.runs(), &self.run_id);
         }
         log::info!(
             "finished: exit {}, commit {}, quality {}",

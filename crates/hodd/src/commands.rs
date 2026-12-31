@@ -44,6 +44,7 @@ pub fn dispatch(cli: Cli, seams: crate::worker::seams::Seams) -> Exit {
                         task_time_limit_minutes,
                         verbosity,
                         vss_seams: seams.vss,
+                        close_on_sigterm: seams.close_on_sigterm,
                         binary: seams.binary,
                     },
                 ),

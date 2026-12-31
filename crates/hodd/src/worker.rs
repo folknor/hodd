@@ -19,7 +19,9 @@ use hodd_repo::{
 use hodd_source::{LiveResolver, NoteSink, Resolver, ShadowSource, WalkNoteKind};
 
 use crate::exit::Exit;
-use crate::protocol::{Artifact, ArtifactCheck, Job, Msg, ResolverSpec, Summary, WorkerResult};
+use crate::protocol::{
+    Artifact, ArtifactCheck, Counts, Job, Msg, ResolverSpec, Summary, WorkerResult,
+};
 use crate::status::limits::{
     ARTIFACT_PROBLEM_BYTES, MAX_FILE_ERRORS, MAX_NOTE_SAMPLES, MESSAGE_BYTES, NOTE_SAMPLE_BYTES,
     bounded, shorten,
@@ -596,6 +598,12 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
     if let Err(e) = seams.hang(seams::HangPoint::AfterCommitted) {
         return report_fatal(e);
     }
+    let s = snap.summary.clone().unwrap_or_default();
+    let counts = archive_counts(&snap, &s, &diagnostics);
+    send(&Msg::Counts(counts.clone()));
+    if let Err(e) = seams.hang(seams::HangPoint::AfterCounts) {
+        return report_fatal(e);
+    }
 
     // Manifest files must be regular files of the stated size in the committed
     // tree. The snapshot's summary already says whether they went into it. Reading them
@@ -608,8 +616,11 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
         check_artifacts(&job.artifacts, repo, &snap)
     };
 
-    let s = snap.summary.clone().unwrap_or_default();
-    let result = build_result(&snap, &s, snapshot_id, artifacts, &diagnostics);
+    let result = WorkerResult {
+        snapshot_id,
+        counts,
+        artifacts,
+    };
     // A measurement never changes the run's outcome: the snapshot may already be committed,
     // and the benchmark harness fails on its own when the report is missing.
     if let Some(path) = &seams.bench_report
@@ -689,20 +700,17 @@ fn parent_warnings(parent: &ParentOutcome) -> Vec<String> {
     warnings
 }
 
-fn build_result(
+fn archive_counts(
     snap: &SnapshotFile,
     s: &SnapshotSummary,
-    snapshot_id: Option<String>,
-    artifacts: Vec<ArtifactCheck>,
     diagnostics: &EntryDiagnostics,
-) -> WorkerResult {
+) -> Counts {
     let sample = diagnostics
         .errors
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
-    WorkerResult {
-        snapshot_id,
+    Counts {
         parent_id: snap.parent.map(|p| p.to_hex().as_str().to_string()),
         summary: Summary {
             files_new: s.files_new,
@@ -718,7 +726,6 @@ fn build_result(
         },
         errors: sample.messages,
         omitted_errors: sample.omitted,
-        artifacts,
     }
 }
 
@@ -975,14 +982,14 @@ mod tests {
             &diagnostics,
         )?;
         let summary = snap.summary.as_ref().context("missing snapshot summary")?;
-        let result = build_result(&snap, summary, None, vec![], &diagnostics);
+        let counts = archive_counts(&snap, summary, &diagnostics);
         let warnings = diagnostics.note_warnings();
 
-        assert_eq!(result.summary.total_files_processed, 8);
-        assert_eq!(result.summary.total_bytes_processed, 24);
-        assert_eq!(result.summary.error_count, 0);
-        assert!(result.errors.is_empty());
-        assert_eq!(result.omitted_errors, 0);
+        assert_eq!(counts.summary.total_files_processed, 8);
+        assert_eq!(counts.summary.total_bytes_processed, 24);
+        assert_eq!(counts.summary.error_count, 0);
+        assert!(counts.errors.is_empty());
+        assert_eq!(counts.omitted_errors, 0);
         assert_eq!(warnings.len(), 1);
         let warning = &warnings[0];
         assert!(

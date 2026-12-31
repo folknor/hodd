@@ -173,7 +173,9 @@ pub struct LastSuccess {
 /// The run report. It follows the worker protocol's rule (`crate::protocol`): every field
 /// written, every field required on read (an `Option` as `null`), unknown fields refused
 /// at every level. The summary and artifact checks are the worker's own types, recorded
-/// as reported. A change to any of it bumps [`STATUS_VERSION`].
+/// as reported. Without a report from the worker the summary is all zeros and the artifact
+/// checks are empty, which this version cannot tell from a report of nothing. A change to
+/// any of it bumps [`STATUS_VERSION`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Status {
@@ -322,7 +324,11 @@ fn lock_status_dir(dir: &Path, wait: Duration) -> Result<File> {
 ///
 /// A replacement whose directory sync failed is a warning, not an error: the new file is
 /// in place and is what the run reports, so the exit and the event log stay in agreement
-/// with it; only its survival across a crash is uncertain.
+/// with it; only its survival across a crash is uncertain. The warning is in the run log
+/// alone: the file cannot describe its own replacement, writing it again would meet the same
+/// fault, and only Unix, which has no event log, gets here. If the status is in the state
+/// directory, as by default, a fault that lasts stops later backups when they bind the
+/// journal or confirm its binding.
 pub fn write(path: &Path, status: &Status) -> Result<String> {
     write_waiting(path, status, LOCK_WAIT)
 }
@@ -449,8 +455,8 @@ mod tests {
             consistency_unverified: true,
         }];
         status.writer_findings = vec!["f".into()];
-        status.summary = report.summary;
-        status.errors = report.errors;
+        status.summary = report.counts.summary;
+        status.errors = report.counts.errors;
         status.warnings = vec!["w".into()];
         status.hooks = vec![HookStatus {
             name: "sql".into(),
@@ -547,8 +553,8 @@ mod tests {
             consistency_unverified: true,
         }];
         s.writer_findings = vec!["f".into()];
-        s.summary = report.summary;
-        s.errors = report.errors;
+        s.summary = report.counts.summary;
+        s.errors = report.counts.errors;
         s.warnings = vec!["w".into()];
         s.hooks = vec![HookStatus {
             name: "sql".into(),

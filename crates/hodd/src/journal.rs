@@ -1,6 +1,6 @@
 //! The run journal `runs.jsonl`: appended, one JSON
 //! line per state change; the last line for a run id wins. This, not `status.json`, is
-//! the record of unresolved runs. A run ends by compacting it ([`Journal::compact`]).
+//! the record of unresolved runs. A run compacts it before its backup ([`Journal::compact`]).
 //!
 //! A journal serves one repository. On the first open, a durable rewrite puts a
 //! binding record (`{"repository":"<id>"}`) first, before reconciliation or worker start, and
@@ -351,8 +351,7 @@ impl<'a> Journal<'a> {
         if !bytes.ends_with(b"\n") {
             bytes.push(b'\n');
         }
-        // A binding whose durability is unconfirmed must not authorise a worker.
-        self.replace(&bytes, true)
+        self.replace(&bytes)
     }
 
     /// Confirms that the binding a read found is durable before the run relies on it.
@@ -513,6 +512,13 @@ impl<'a> Journal<'a> {
     /// but does not count as listed. So if no complete backup is ever listed again, every
     /// good run stays. Without a complete listing every good run is kept. An unbound
     /// journal with an unreadable line is left as it is.
+    ///
+    /// The caller has confirmed the binding, from an earlier read. Two reads under the run
+    /// lock are taken to agree, so the binding is not compared again.
+    ///
+    /// After an error the journal is whole, old or new. If it is the new one, its directory
+    /// sync failed, and a crash could bring the old one back without what was appended since.
+    /// Call [`Self::confirm_binding`] before relying on another append.
     pub fn compact(&mut self, listed: Option<&BTreeSet<String>>, current: &str) -> Result<bool> {
         let read = self.latest()?;
         // An unreadable line in an unbound journal may be its lost binding: keep it, so
@@ -561,18 +567,17 @@ impl<'a> Journal<'a> {
             );
             text.push('\n');
         }
-        // Only its durability can be unconfirmed then, and the dropped lines carried
-        // nothing a later run reads.
-        self.replace(text.as_bytes(), false)?;
+        self.replace(text.as_bytes())?;
         Ok(true)
     }
 
-    /// Replaces the journal with `bytes` (synced temp, durable replace). With
-    /// `need_durable`, an unconfirmed directory sync is an error rather than a warning.
+    /// Replaces the journal with `bytes` (synced temp, durable replace). An unconfirmed
+    /// directory sync is an error, although the new journal is then in place: a worker must
+    /// not start on a journal that a crash can take back.
     ///
     /// Leftover temporaries of killed runs are removed first. Safe under the run lock:
     /// every writer of this journal holds it.
-    fn replace(&mut self, bytes: &[u8], need_durable: bool) -> Result<()> {
+    fn replace(&mut self, bytes: &[u8]) -> Result<()> {
         let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
         let name = self
             .path
@@ -592,16 +597,8 @@ impl<'a> Journal<'a> {
             Err(ReplaceError::NotPublished(e)) => {
                 Err(anyhow::Error::new(e).context(format!("replacing {}", self.path.display())))
             }
-            Err(ReplaceError::NotDurable(e)) if need_durable => Err(anyhow::Error::new(e)
+            Err(ReplaceError::NotDurable(e)) => Err(anyhow::Error::new(e)
                 .context(format!("syncing the directory of {}", self.path.display()))),
-            // The new journal is in place; only its durability is unconfirmed.
-            Err(ReplaceError::NotDurable(e)) => {
-                log::warn!(
-                    "journal {} rewritten, but syncing its directory failed: {e}",
-                    self.path.display()
-                );
-                Ok(())
-            }
         }
     }
 }

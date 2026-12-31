@@ -1161,6 +1161,194 @@ fn outcome_journaled_on_the_second_try_is_a_warning() -> Result<()> {
     Ok(())
 }
 
+/// In a closing console the second try comes after the whole status write, whether that works
+/// or not, and a Ctrl-C does not cut it short.
+#[cfg(all(target_os = "linux", feature = "test-seams"))]
+#[test]
+fn closing_console_journals_the_outcome_after_the_status() -> Result<()> {
+    for published in [true, false] {
+        let e = Env::initialized()?;
+        if !published {
+            fs::create_dir_all(e.path("state/status.json/entry"))?;
+        }
+        let journal = shell_path(&e.path("state/runs.jsonl"));
+        let thawed = e.path("thawed");
+        // The first try comes between the two hooks, and must have failed. The second hook
+        // ends only by the close.
+        e.write_config(
+            "off",
+            &format!(
+                "[[hook]]\nname = \"freeze\"\nwhen = \"before-snapshot\"\ncommand = {}\n\
+                 [[hook]]\nname = \"thaw\"\nwhen = \"always-after\"\ntimeout = \"60s\"\ncommand = {}\n",
+                hook_command(&format!("chmod 0444 {journal}"), ""),
+                hook_command(
+                    &format!(
+                        "if (echo >> {journal}); then exit 1; fi; chmod 0600 {journal}; touch {}; exec sleep 60",
+                        shell_path(&thawed)
+                    ),
+                    ""
+                ),
+            ),
+        )?;
+        let log = e.path("close.stderr");
+        let mut child = driver_command()
+            .args(["-v", "backup", "--config"])
+            .arg(e.config())
+            .env("HODD_FAKE_CONSOLE_CLOSE", "sigterm")
+            .stderr(fs::File::create(&log)?)
+            .spawn()?;
+        let result = (|| -> Result<_> {
+            let pid = libc::pid_t::try_from(child.id())?;
+            wait_for_interrupt_test("the cleanup hook", || Ok(thawed.exists().then_some(())))?;
+            for signal in [libc::SIGTERM, libc::SIGINT] {
+                send_signal(pid, signal)?;
+                wait_for_interrupt_test("the signal's delivery", || {
+                    Ok((!signal_is_pending(pid, signal)?).then_some(()))
+                })?;
+                // Its handler has begun; let it end.
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            wait_for_interrupt_test("supervisor exit", || Ok(child.try_wait()?))
+        })();
+        if result.is_err() {
+            _ = child.kill();
+            _ = child.wait();
+        }
+        let log = fs::read_to_string(&log)?;
+        let exit = if published { 0 } else { 1 };
+        assert_eq!(result?.code(), Some(exit), "{log}");
+        let written = log
+            .find(if published {
+                "status written"
+            } else {
+                "writing status: "
+            })
+            .with_context(|| format!("no status write: {log}"))?;
+        let retried = log
+            .find("the outcome is in the journal after all")
+            .with_context(|| format!("no second try: {log}"))?;
+        assert!(written < retried, "{log}");
+        let entry = e.journal()?.pop().context("empty journal")?;
+        assert_eq!(entry["state"], "committed", "{entry}");
+        assert_eq!(entry["quality"], "complete", "{entry}");
+        if published {
+            let status = e.status()?;
+            assert_eq!(entry["run_id"], status["run_id"], "{entry}");
+            assert_eq!(entry["snapshot_id"], status["snapshot_id"], "{entry}");
+            assert!(
+                status["errors"]
+                    .to_string()
+                    .contains("the second comes after the status"),
+                "{status}"
+            );
+            assert!(
+                status["hooks"][1]["error"]
+                    .to_string()
+                    .contains("console close grace"),
+                "{status}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Whether `signal`, sent to the process, still waits for a thread to take it.
+#[cfg(all(target_os = "linux", feature = "test-seams"))]
+fn signal_is_pending(pid: libc::pid_t, signal: libc::c_int) -> Result<bool> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
+    let pending = status
+        .lines()
+        .find_map(|line| line.strip_prefix("ShdPnd:"))
+        .context("no ShdPnd line")?;
+    Ok(u64::from_str_radix(pending.trim(), 16)? >> (signal - 1) & 1 == 1)
+}
+
+/// The upkeep of the state directory does not wait for a run that ends in peace.
+#[cfg(unix)]
+#[test]
+fn a_run_that_is_killed_has_done_its_upkeep() -> Result<()> {
+    let e = Env::with_complete_backup()?;
+    let good = e.status()?["run_id"].clone();
+    let mut journal = fs::OpenOptions::new()
+        .append(true)
+        .open(e.path("state/runs.jsonl"))?;
+    for n in 0..70 {
+        let line = serde_json::json!({
+            "run_id": format!("not-{n}"),
+            "state": "not",
+            "time": "2026-01-01T00:00:00Z",
+        });
+        writeln!(journal, "{line}")?;
+    }
+    for n in 0..35 {
+        fs::create_dir_all(e.path(&format!("state/runs/00000000-0000-4000-8000-{n:012}")))?;
+    }
+    e.write_config(
+        "off",
+        &format!(
+            "[[hook]]\nname = \"kill\"\nwhen = \"before-snapshot\"\ncommand = {}\n",
+            hook_command("kill -KILL $PPID", "")
+        ),
+    )?;
+    let (code, log) = e.hodd(&["backup"])?;
+    assert_eq!(code, -1, "{log}");
+    let entries = e.journal()?;
+    // The binding, the good run and this one.
+    assert_eq!(entries.len(), 3, "{entries:?}");
+    assert_eq!(entries[1]["run_id"], good);
+    assert_eq!(entries[2]["state"], "started");
+    assert_eq!(fs::read_dir(e.path("state/runs"))?.count(), 30);
+    Ok(())
+}
+
+/// A journal that cannot be compacted is a warning in the status of the run that tried.
+#[cfg(unix)]
+#[test]
+fn failed_compaction_is_a_status_warning() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let e = Env::initialized()?;
+    // Creates every entry of the state directory that the next run needs.
+    e.backup()?;
+    let mut journal = fs::OpenOptions::new()
+        .append(true)
+        .open(e.path("state/runs.jsonl"))?;
+    for n in 0..70 {
+        let line = serde_json::json!({
+            "run_id": format!("not-{n}"),
+            "state": "not",
+            "time": "2026-01-01T00:00:00Z",
+        });
+        writeln!(journal, "{line}")?;
+    }
+    let report = e.path("report/status.json");
+    e.write_config(
+        "off",
+        &format!("[status]\nfile = {}\n", config_path(&report)),
+    )?;
+    let state = e.path("state");
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o500))?;
+    let writable = fs::write(state.join("probe"), b"").is_ok();
+    let ran = e.hodd(&["backup"]);
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;
+    anyhow::ensure!(
+        !writable,
+        "a read-only directory can still be written (running as root?)"
+    );
+    let (code, log) = ran?;
+    assert_eq!(code, 0, "{log}");
+    let status: Value = serde_json::from_str(&fs::read_to_string(&report)?)?;
+    assert_eq!(status["quality"], "complete", "{status}");
+    assert!(
+        status["warnings"]
+            .to_string()
+            .contains("compacting the journal failed"),
+        "{status}"
+    );
+    assert!(e.journal()?.len() > 70);
+    Ok(())
+}
+
 /// Without a status file the exit is the only report left, so it is no longer 0. The hooks
 /// have been told how the backup went, and the journal keeps that.
 #[test]
@@ -2094,9 +2282,10 @@ fn worker_deadline_stop() -> Result<()> {
 #[cfg(all(not(windows), feature = "test-seams"))]
 #[test]
 fn deadline_after_commit_does_not_lose_the_backup() -> Result<()> {
-    for (point, quality) in [
-        ("after-committed", Value::Null),
-        ("after-result", Value::from("complete")),
+    for (point, files, quality) in [
+        ("after-committed", 0, Value::Null),
+        ("after-counts", 3, Value::Null),
+        ("after-result", 3, Value::from("complete")),
     ] {
         let e = Env::initialized()?;
         e.write_config("off", &manifest_hook(&e.path("data/stage/db.bak"))?)?;
@@ -2117,7 +2306,18 @@ fn deadline_after_commit_does_not_lose_the_backup() -> Result<()> {
         let stopped = e.status()?;
         assert_eq!(stopped["commit"], "committed", "{point}: {stopped}");
         assert_eq!(stopped["quality"], quality, "{point}: {stopped}");
-        // The final counts are there without the worker's result.
+        // Nothing in the status says that the zeros before the counts are no counts.
+        assert_eq!(
+            stopped["summary"]["total_files_processed"], files,
+            "{point}: {stopped}"
+        );
+        let checked = usize::from(!quality.is_null());
+        assert_eq!(
+            stopped["artifacts"].as_array().map(Vec::len),
+            Some(checked),
+            "{point}: {stopped}"
+        );
+        // The final warning counts are there without the worker's result.
         let warnings = stopped["warnings"].to_string();
         assert!(warnings.contains("excluded by glob: 1"), "{stopped}");
         assert!(!warnings.contains("last warning counts"), "{stopped}");
