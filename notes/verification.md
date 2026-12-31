@@ -62,12 +62,12 @@ Windows can answer:
 `test-windows-scripts.ps1` among them, have run. A run of the Windows workflow with the SQL job settles it, apart
 from the smoke beyond `-FixtureOnly`. (swarm work on the script modules)
 
-## VER-220 - The two-hop mount test passes without its fixture
+## VER-233 - Lifecycle case cleanup can kill an unrelated process
 
-`two_hop_mount_resolves_to_child_shadow` in `crates/hodd-vss/tests/windows.rs` prints a SKIP line and returns
-success if `HODD_VSS_MOUNT_FIXTURE` is not set. The harness hides the output of a passing test. It is an ignored
-test and `windows-vss.ps1` skips it by name without the fixture, so only a plain `--ignored` run is misled.
-`shadow_walk_crosses_two_volume_mounts` fails in the same case. (swarm work on CI)
+`Invoke-LifecycleCase` in `scripts/windows-lifecycle.ps1` ends by running `Stop-Process -Force` on every process id the
+case observed, also after those processes have exited and been checked. If Windows has given such an id to another
+process by then and the runner may end it, the cleanup kills that process. Keeping process objects instead of bare ids
+would tie the cleanup to the processes observed. (swarm work on settled findings)
 
 ## VER-216 - Nothing about cloud files has been run on Windows
 
@@ -83,20 +83,13 @@ directories on the live volume for their attributes and names without `FILE_FLAG
 `located_ancestor` in `win/volume.rs` goes through cloud directories without asking whether they are partly
 present. (swarm work on cloud files)
 
-## VER-210 - No test covers the VSS teardown when the handle goes away before handoff
+## VER-018 - No test sees the pipeline bench refuse a run that did other work
 
-The worker thread in `hodd_vss::win` logs teardown issues itself when the handle goes away before handoff or
-before sending a command. The drop test covers only the second case; the doc comment on `run` says the first is
-untested. (swarm work on VSS mounts)
-
-## VER-018 - Bench contract tests echo their stubs
-
-`benches/tests/bench-contracts.lua` are honest contract tests of argv and ordering with stubbed
-children, but the record checks (`archive_seconds == 0.25`, `worker_peak_rss_bytes == 8192`)
-only echo the stub. The real correctness gates live in `backup-v1.py summarize` and in
-`run_pipeline`, which the contracts never exercise. The positional checks
-(`origins[7] == "input"`, `argv[3] == "8"`) are tied to argument order, so a reordering breaks
-them with no behaviour change. (repo-verify)
+`brokkr check` runs `Scenario::Stalled` and `Scenario::Unchanged` through `run_fixture`, where the
+work counts match. It never runs `Scenario::Steady` or `Scenario::Cancel`, so the cancellation gate and
+the check of the injected error are exercised only by a real bench run, and no test shows that a
+wrong file or byte count is refused. The planned totals come from the same `Source` that drives
+the run, so a cycle lost while building it would shrink both sides and pass. (repo-verify)
 
 ## VER-047 - The Linux VSS end-to-end tests never run the production resolver
 
@@ -131,15 +124,15 @@ notes that writing through `$held` would close the gap only if timed after snaps
 which the script cannot observe, and would accept the split as long as it is known which test
 proves what. (vss, windows-scripts)
 
-## VER-053 - The planner's fake topology and the real one compare differently
+## VER-053 - The tests of live mount discovery and of a handle gone before handoff have not run on Windows
 
-`FakeTopo` matches volumes and folders exactly, while `Plan::volume_index` matches volume names
-ASCII case-insensitively. The rules for locating an enumerated folder (`plan::locate`,
-`plan::proven_ancestors`) and for volumes with several names are tested against fake answers.
-The handle calls behind them in `win/volume.rs` have two Windows tests, which have not run: the
-ancestor search and the canonical volume name on the test executable, and a volume mounted in a
-folder of its own (`a_mount_folder_gives_its_own_name_and_target`, elevated).
-`LiveTopology::mount_folders`, the enumeration itself, has none. (vss)
+In `win/volume.rs`, `root_verification_rejects_a_different_file_id` now also covers the canonical
+volume name and the ancestor search, and `a_mount_folder_gives_its_own_name_and_target` (elevated)
+mounts a volume in two folders of its own, enumerates them and reads each one's name and target.
+In `win/mod.rs`, `a_handle_gone_before_the_handoff_leaves_no_snapshots` (elevated) checks a real
+set. Linux tests cover the planner's comparisons, the ancestor rules and the order of the handoff,
+not the Win32 enumeration, the handle queries or the COM cleanup. A run of the Windows workflow
+settles it. (vss)
 
 ## VER-071 - The event log ids and levels are unproven on Windows
 
@@ -278,11 +271,12 @@ The Node round trip moved to hodd-repo and its module doc names the fixture as t
 restic sources. The Windows VSS job now captures stock restic's `cat tree` bytes and version as an
 artifact; those bytes still have to be reviewed and wired into the test. (source)
 
-## VER-049 - Writer selection by class GUID and the strict preset are unrun
+## VER-049 - Some writer selection and writer findings are unproven on Windows
 
 The SQL job now covers selection by writer name and an inventory refusal for a missing required
 writer. Selection by class GUID and the README's `strict` preset have not run on the runner.
-(vss)
+The findings judged after `BackupComplete` are tested only with made-up statuses on Linux; no real
+writer failure has been exercised on Windows. (vss; swarm work on writer findings)
 
 ## VER-050 - The SQL job restores the hook's .bak, not the VSS-captured files
 

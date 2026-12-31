@@ -64,9 +64,6 @@ Steps 1 to 3 are done.
 5. REST transport runs on ureq and straumr-tls. Left to do:
    - Run it on Windows: a backup over TLS as SYSTEM, trusted through the machine's
      certificate store, and the same on a VM whose host hides AVX2, BMI2 and ADX.
-   - Stream packs without flattening them into one buffer first. A retry or a 307 or 308
-     redirect sends the body again, so it needs a reader that can start over. Evaluate
-     `bytes` with it.
    - Measure with a bandwidth and RTT cap. `rest_transfer_speed` in `rest.rs` (ignored,
      run by hand with `--release`) covers unshaped loopback only.
 
@@ -99,9 +96,8 @@ Open laterals:
   `brokkr check` would be expected to fail here. Read, not run.
 - For the user, about the harness permission rules: a `git commit` was denied, apparently because the deny rule
   `git -C * push *` matched the word "push" in the commit message. Rewording it got it through.
-- Stale statements in the notes files, read at cec0817: DES-019 in `design.md` says `SharedIndexer` is an `Arc<RwLock>`,
-  but it is an `Arc` with mutexes inside. In
-  `pinky.md` (on hold), OWN-013 records the target volume root's metadata for a crossed mount where the code keeps the
+- Stale statements in `pinky.md` (on hold), read at cec0817. OWN-013 records the target volume root's metadata
+  for a crossed mount where the code keeps the
   mount folder's own, assigns a `reference/snapshot-fields.md` that does not exist, and the table still lists VER-005,
   VER-006 and VER-078, which are closed.
 - `notes/benchmarking.md` says `brokkr bench --commit` builds the revisions in git worktrees, which the owner's rules

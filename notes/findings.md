@@ -111,24 +111,37 @@ large the report gets.
 **Fix:** none decided.
 **Footprint:** `src/supervisor.rs`, `src/status.rs`.
 
-## LAT-146 - Starting a hook or the worker can block the supervisor with no bound
+## LAT-147 - Directory markers and unchanged files take the slots of the file readers
 
-**Sources:** swarm work on the waits before the worker (implementer's spar partner). **Evidence:** read in source,
-not reproduced.
-**When:** now. It takes a `PATH` directory, a hook program or a hodd executable on a share that does not answer.
+**Sources:** swarm work on pipeline memory (implementer). **Evidence:** seen with the pipeline benchmark and read in
+source. The cost to a real backup was not measured.
+**When:** now. It takes few changed files per directory and files long enough for the reading to matter, such as a
+directory for each virtual disk, database or mail store.
 
-On Windows `spawn_hook` (`src/platform.rs`) resolves a bare program name with a `symlink_metadata` call in each `PATH`
-directory in turn (`resolve_hook_program`) and then calls `CreateProcessW`; `spawn_worker` calls `CreateProcessW`
-too. On Linux the spawn searches `PATH` itself. A hook's start comes after the last check of the interrupt and the
-deadline, so neither is noticed while it blocks, and if the call returns after all, the hook starts although the run
-was told to stop. Always-after hooks take the same path before the status is written, so a run that already gave up
-on an earlier step can still lose its status there.
+`Archiver::walk` sends every walk item through `ordered_map`: files to read, and also the begin and end marker of each
+directory, symlinks and files whose content comes from the parent. A reader holds its slot from the pull of an item to
+its ordered yield. One that draws a marker is done at once but then waits for every item before it, so it reads nothing
+meanwhile. Long files in directories of their own are read one at a time, and the data packer gets one stream. The
+output is right; only throughput is lost.
 
-**Fix:** create the process suspended in its job on a helper thread, and resume it only if the supervisor still wants
-it, else end it. An always-after hook must still start after an interrupt. Moving only the `PATH` lookup off the
-supervisor thread leaves the same hang in the call after it.
-**Footprint:** `src/platform.rs`, `src/hooks.rs`, `src/supervisor.rs`.
-**Existing entries:** DES-051.
+**Fix:** let items without content pass the readers without a slot, for instance through an ordered buffer beside the
+results with a bound of its own. A waiting directory marker can carry the bytes of a marked parent tree, so the account
+of those in `parallelism/budget.rs` has to include the buffer.
+**Footprint:** `repo/pipeline.rs`, `repo/archiver.rs`, `repo/parallelism/budget.rs`.
+**Existing entries:** DES-009.
+
+## LAT-148 - A writer status gather that fails partway loses the writers already read
+
+**Sources:** swarm work on writer findings (implementer's spar partner). **Evidence:** read in source, not run.
+**When:** now. It takes a failed writer early in the list and an error or an expired deadline on a later one.
+
+`gather` in `win/status.rs` reads the writers one by one with `GetWriterStatus`. When a later call fails or the budget
+runs out, it returns the error alone and `check_status` reports `Unavailable`. The operator sees that the writer status
+was unavailable, not which writer had failed. The same holds at Prepare, Snapshot and Complete.
+
+**Fix:** none decided. It has to say how Prepare and Snapshot treat an incomplete list.
+**Footprint:** `crates/hodd-vss/src/win/status.rs`, `crates/hodd-vss/src/types.rs`, `crates/hodd-vss/src/writer.rs`.
+**Existing entries:** DEF-041.
 
 # Part 2: waits on, or resolved by, new work
 

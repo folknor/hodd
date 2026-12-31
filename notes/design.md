@@ -282,55 +282,48 @@ backup. (repo-pipeline)
 ## DES-011 - Dedupe is decided in four places by three different structures
 
 For a data blob: `FileArchiver::backup_reader` checks `index.has_data` (the pre-backup global
-index); the packer's early `filter` checks `RawPacker::has` under a `RwLock` read;
-`BasicPacker::add_raw` checks `ids` again under the write lock (the real decision). For a tree
-blob: `TreeArchiver::backup_tree` checks `failures`, `rewritten` and `index.has_tree` and
-manages `skipped` retention, then the packer repeats its own two checks. The
-`RwLock<RawPacker>` exists only so the early filter can read `ids`, so the lock also wraps the
-writer actor and the pack being assembled.
+index); the packer's early `filter` reads the shared `ids` set; `BasicPacker::add_raw` checks
+`ids` again (the real decision). For a tree blob: `ListedTrees::emit` checks the index and the
+trees whose listed copies could not be read, then the packer repeats its own two checks.
 
 Right shape. "Is this blob already stored, by type" is one question: global index (live) or
 admitted this run. It should be one object per blob type (`BlobSink` or `Deduper`) owning the
-`ids` set and the index handle, answering once before compression, with admission atomic (a
-`Mutex<HashSet>` insert-if-absent, or a single-threaded admission stage, since admission order
-is already serialized). `BasicPacker` then never sees a duplicate, the `has` filter and the
-`add_raw -> bool` return go, and `RawPacker` needs no lock. The tree-specific rule ("the index
-lists it but this run failed to read every live copy, so write it anyway") is a policy over the
-same question and belongs in the same sink, not the tree archiver (DES-012). (repo-pipeline)
+`ids` set and the index handle, answering once before compression, with atomic admission
+(insert-if-absent under a lock, or a single-threaded admission stage, since admission order is
+already serialized). The set itself stays exact and kept across packs, for the reasons at
+`BasicPacker::ids`. `BasicPacker` then never sees a duplicate, and the early filter and the
+`add_raw -> bool` return go. The tree-specific rule ("the index lists it but this run failed to
+read every live copy, so write it anyway") is a policy over the same question and belongs in the
+same sink, not the tree archiver (DES-012). (repo-pipeline)
 
-## DES-012 - Live-read repair is smeared across Parent, Tree, TreeArchiver and the index
+## DES-012 - Parent tree reads and tree writes go through different owners
 
-The invariant "a listed tree we could not read must be rewritten" is implemented by
-`StoredTree::parent_from_backend` plus `LiveRead` (`blob/tree.rs`, which therefore knows about marked
-packs and backup parents), `load_parent_tree` plus `LiveReadFailures` (`parent.rs`, shared via
-`Arc<Mutex>` into the tree archiver), `TreeArchiver::{failures, rewritten, skipped,
-skipped_bytes, repair_skipped_failures}` with the 64 MiB retention budget, the `unrepaired` list
-returned through `finalize`, and `Archiver::run` turning it into a tag and a summary count: one
-feature in five types across three modules. The tree archiver, whose job is building directory
-trees in order, is mostly this feature by line count.
+`ListedTrees` (`archiver/listed_trees.rs`) owns what a backup does about a listed tree it could
+not read: skip or write, the retained bytes and the repair. The reading side is elsewhere:
+`StoredTree::parent_from_backend` with `LiveRead` (`blob/tree.rs`, which therefore knows about
+marked packs and backup parents) and `load_parent_tree` (`parent.rs`), whose failures travel on
+the directory item, or into `TreeArchiver::new` for the root, to reach `ListedTrees`.
 
 Right shape. A single `TreeStore` (or the tree `BlobSink` from DES-011) that is the only thing
-reading and writing tree blobs during a backup. Parent reads go through it, so it records
-failed live reads itself; tree writes go through it, so it decides write, skip or retain and
-does the end-of-run repair itself; it returns the unrepaired set. `Parent` then only walks
-trees, `TreeArchiver` only assembles them, and `blob/tree.rs` goes back to being the tree format
-(serialize, deserialize, sort order). `LiveRead`, `LiveReadFailures` and the `Arc<Mutex>`
-sharing disappear into one owner. (repo-pipeline)
+reading and writing tree blobs during a backup, and returns the unrepaired set. `Parent` then
+only walks trees, `TreeArchiver` only assembles them, and `blob/tree.rs` goes back to being the
+tree format (serialize, deserialize, sort order). The repair must keep following from the order
+of the walk alone, without a map shared between the threads. (repo-pipeline)
 
 ## DES-013 - The marked-pack read path is a rustic-prune remnant
 
 `packs_to_delete`/`packs_to_recover` are a rustic index extension; stock restic never writes
 them, and hodd leaves prune to stock restic. So `MarkedTrees`, `IndexCollector::extend_marked`,
 `ReadIndex::get_marked_trees`, the second `read_first` in `parent_from_backend`,
-`LiveRead::Failed { marked }`, and the "marked bytes" half of `LiveReadFailures` and
-`repair_skipped_failures` exist to serve a repository a rustic prune touched, which is outside
+`LiveRead::Failed { marked }`, and `LiveReadFailure::marked` with its use in
+`ListedTrees::fail` exist to serve a repository a rustic prune touched, which is outside
 what hodd is (one repository per server, pruned by restic). The hodd-repo README bullet on tree
 blobs of marked packs presents this as a feature; the hunter reads the document as recording a
 carry-over that should be cut, along with the
-`skipped_without_retained_bytes_is_written_from_marked_bytes` test. Keeping the index files'
+`skipped_tree_without_retained_bytes_is_written_from_marked_bytes` test. Keeping the index files'
 fields for parsing (and for unreferenced-pack cache eviction) is fine; holding their trees in
 memory and reading from them is not. Reach: `index.rs`, `binarysorted.rs`, `blob/tree.rs`,
-`parent.rs`, `tree_archiver.rs`. (repo-pipeline)
+`parent.rs`, `listed_trees.rs`, `tree_archiver.rs`, `parallelism/budget.rs`. (repo-pipeline)
 
 ## DES-014 - SnapshotSummary is assembled by six hands
 
@@ -412,7 +405,6 @@ read concern living in the index module and belongs beside the backend read path
 
 ## DES-019 - Smaller pipeline shape items
 
-- `SharedIndexer` is `Arc<RwLock>` but only ever takes the write lock outside tests.
 - `units.rs` mixes `ByteSize` (a public config and display type) with crate-internal unit
   constants; `ByteSize` is used for one debug log in the tree archiver and in config options.
   Harmless, but it is the config layer's type.
@@ -499,23 +491,20 @@ both enter through `prepare_archive`, the call the worker makes. (repo-verify)
 
 Shape now. `verify/fixture.rs` shells out to `python3 benches/fixtures/backup-v1.py`, locating
 it with `env!("CARGO_MANIFEST_DIR")` joined to `../../benches/fixtures` (a build-machine
-absolute path compiled into the binary). It then re-derives node metadata from a summary
-manifest (`mtime_unix`, `file_mode`, `directory_mode`, `mutation.regions`) and from the file
-naming convention (`strip_prefix('f')` then parse), duplicating the generator's knowledge of
-which files it edited. For the incremental case it writes `state/status.json` with
+absolute path compiled into the binary). Of the generator's manifest it reads only
+`planned_edit_files`; names, metadata and contents come from the files on disk. For the
+incremental case it writes `state/status.json` with
 `{"snapshot_id": ...}` only because the generator's `mutate` subcommand reads hodd's
 binary-level status file to confirm a seed exists (`mutate` and `summarize` read
 `state/status.json` and the repository layout).
 
 Cost. A repository-library test depends on a CLI-benchmark script, on Python 3.11 at test time,
-on the hodd binary's status.json schema (preserved across upgrades) and on a filename convention.
+and on the hodd binary's status.json schema (preserved across upgrades).
 Changing `status.json` breaks the verifier through a Python script. The generator is a bench
 artifact versioned with `brokkr.d` changelogs, and the verifier silently rides on it.
 
-Right shape. The generator's contract is a full manifest, not a summary: one record per entry
-(path, kind, mode, mtime, size, content hash, edited flag). Consumers load it; nobody
-re-derives. For hodd-repo tests, a Rust generator in the test-support module produces the same
-model in memory (no Python, no disk walk), and the bench keeps its Python script for the CLI
+Right shape. For hodd-repo tests, a Rust generator in the test-support module produces the
+source files (no Python), and the bench keeps its Python script for the CLI
 benchmark only. `mutate` takes the seed snapshot id (or nothing) as an argument rather than
 reading `status.json`. (repo-verify)
 
@@ -1047,10 +1036,7 @@ The interrupt state machine and console handler themselves are in `interrupt.rs`
 Right shape. Split by subject: `process` (containment, wake, wait; it takes a `&dyn Cancel` or
 close-deadline provider as a parameter), `password` with its own `os` submodule (DPAPI, ACL'd
 write), `eventlog` with its own writer, and `host` (host name, privileges, FNTB, host paths),
-each with its own narrowly scoped `unsafe` allowance. Also unify the spawn API: `hooks.rs` branches on cfg between
-`platform::spawn_hook(&cmd, &stdout, &log)` on Windows and `platform::spawn_contained(&mut cmd,
-&reap)` elsewhere, with different signatures, and `spawn_worker` hides the same split
-internally; one `spawn_contained(cmd, stdio)` should cover both. (binary-control)
+each with its own narrowly scoped `unsafe` allowance. (binary-control)
 
 ## DES-052 - Single-value check-config flags beside the JSON document
 
@@ -1212,7 +1198,7 @@ Shape now. `ps/register-task.ps1` registers the task, but every value it needs c
 `check-config --json` for the source name and default limit, and `check-config --task-time-limit`
 with `--task-max-runtime` for an override. It hand-quotes the config path with its own
 `ConvertTo-WindowsCommandLineArgument` (a reimplementation of the MSVCRT argv rules that Rust's
-`std::process` already implements and that `platform::spawn_hook` on Windows must also get right),
+`std::process` already implements and that `platform::spawn` on Windows must also get right),
 builds the action string, and registers the event source through .NET
 `EventLog.CreateEventSource`. The task limit then exists in three places: the formula in
 `supervisor::task_time_limit_minutes`, the task's `ExecutionTimeLimit`, and the

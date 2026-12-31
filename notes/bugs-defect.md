@@ -25,35 +25,12 @@ too and say so. Sibling documents: `bugs.md`, `hygiene.md`, `hygiene-policy.md`,
    inline instead.
 ```
 
-## DEF-025 - Fixture::walk takes metadata from the manifest, not from stat
-
-`Fixture::walk` takes all directory and file metadata from `fixture.json` instead of `stat`.
-That matches the generator today, but a generator change to modes or mtimes not reflected in
-the manifest would go unnoticed, because the verifier feeds those same nodes to the archiver.
-(repo-verify)
-
-The 2026-12-13 verification hunt adds: node metadata in the verifier is tautological. Its
-`Source` hands the archiver the very `Node` values `Fixture::walk` built from `fixture.json`, and
-`check_tree` expects those same nodes back; the verifier never touches hodd-source and never
-stats anything. Mode, mtime and size go from the manifest back to the manifest (a stock restic
-restore now proves restic reads them back as written); owner is set to the restoring user only so
-that restore's lchown is a no-op; ctime, inode, ACLs and `generic_attributes` are never set, so
-never checked. It proves the archiver does not mangle nodes it is handed, nothing about metadata
-capture. (repo-verify)
-
 ## DEF-035 - Parent matching across a reparse-class change depends on unproven filter bytes
 
 A file that moves between `File` and `FilterFile` (for example when dedup optimises it) keeps
 its size and mtime and is matched to the parent's content. That is correct because the logical
 bytes are the same, but it depends on the filter serving identical bytes, which `sys/windows.rs`
 calls unproven until run on Windows. (source)
-
-## DEF-041 - Post-complete writer statuses are rarely seen near the deadline
-
-In `complete`, `Budget::until(deadline)` sets the per-phase limit equal to the whole budget, so a
-slow BackupComplete can consume all of it and the following writer-status gather is then always
-`Unavailable`. This matches the documented "both share the remaining time", so the hunter does
-not call it a defect, but post-complete writer statuses are rarely seen near the deadline. (vss)
 
 ## DEF-042 - no-start-after does not keep a backup out of the prune window
 
