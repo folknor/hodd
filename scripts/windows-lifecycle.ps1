@@ -65,6 +65,8 @@ function Wait-Ready([Diagnostics.Process]$Process, [scriptblock]$Find) {
     throw 'Readiness marker did not appear'
 }
 
+# A live child keeps its PID. Reuse after exit can make us wait up to five
+# seconds for a different process and falsely report that the child survived.
 function Assert-Reaped([int[]]$Ids) {
     foreach ($id in $Ids) {
         $process = Get-Process -Id $id -ErrorAction SilentlyContinue
@@ -289,6 +291,7 @@ timeout = "$timeout"
             Copy-Item -LiteralPath $baselineFile -Destination (Join-Path $caseLogs 'reference-argv.json')
             $baseline = Get-Content -LiteralPath $baselineFile -Raw | ConvertFrom-Json
             Write-Host "Reference raw command line $($baseline.raw)"
+            # This comparison is diagnostic only. Different quoting can yield the same argv.
             Write-Host "Raw command lines identical: $($probe.raw -ceq $baseline.raw)"
             if ((ConvertTo-Json -InputObject $baseline.argv -Compress) -cne
                 (ConvertTo-Json -InputObject $probe.argv -Compress)) { throw 'Hook and reference parsed arguments differ' }

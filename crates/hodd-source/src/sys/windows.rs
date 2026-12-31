@@ -103,6 +103,9 @@ const DIRECTORY_BUFFER_WORDS: usize = 8192;
 /// Room for one `FILE_FULL_DIR_INFO` with the longest name, 255 UTF-16 units.
 const ENTRY_BUFFER_WORDS: usize = 128;
 const INITIAL_EA_BUFFER_BYTES: usize = 1024;
+// The 1 MiB ceiling leaves ample room for NTFS's 64 KiB of EAs. If another
+// filesystem needs more, the caller warns about incomplete metadata instead
+// of accepting a partial list from STATUS_BUFFER_OVERFLOW.
 const MAX_EA_BUFFER_BYTES: usize = 1 << 20;
 const INITIAL_STREAM_BUFFER_BYTES: usize = 1024;
 const MAX_STREAM_BUFFER_BYTES: usize = 1 << 24;
