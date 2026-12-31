@@ -69,6 +69,22 @@ case observed, also after those processes have exited and been checked. If Windo
 process by then and the runner may end it, the cleanup kills that process. Keeping process objects instead of bare ids
 would tie the cleanup to the processes observed. (swarm work on settled findings)
 
+## VER-234 - Starting a child through a suspended process has not run on Windows
+
+`platform::spawn` creates every hook and the worker on a thread of its own, suspended in its job, and
+`ContainedChild::supervise` resumes it after a last look at the deadline and the interrupt. On Windows this is only
+linted. The Linux start is another mechanism, so its tests say nothing about it. A Windows run has to show:
+
+- Hooks (`.exe`, `.cmd`, a bare name found in `PATH`, a missing program) and the worker start, run and are stopped as
+  before. `scripts/windows-lifecycle.ps1` covers most of that.
+- An interrupt, a hook's timeout and a console close each end a start that hangs, with the status written. This needs
+  a program or a `PATH` directory on a share that does not answer, and no test does it.
+- The program of a start that was given up never runs, and its suspended process is gone afterwards.
+- Ending the process while the thread is still inside `CreateProcessW` works. It may have to wait for the system to
+  cancel the call.
+
+(swarm work on the bounded child start)
+
 ## VER-216 - Nothing about cloud files has been run on Windows
 
 Unproven: that a downloaded file has no recall attribute as hodd sees it, that a read from the no-follow handle
@@ -83,19 +99,11 @@ directories on the live volume for their attributes and names without `FILE_FLAG
 `located_ancestor` in `win/volume.rs` goes through cloud directories without asking whether they are partly
 present. (swarm work on cloud files)
 
-## VER-018 - No test sees the pipeline bench refuse a run that did other work
-
-`brokkr check` runs `Scenario::Stalled` and `Scenario::Unchanged` through `run_fixture`, where the
-work counts match. It never runs `Scenario::Steady` or `Scenario::Cancel`, so the cancellation gate and
-the check of the injected error are exercised only by a real bench run, and no test shows that a
-wrong file or byte count is refused. The planned totals come from the same `Source` that drives
-the run, so a cycle lost while building it would shrink both sides and pass. (repo-verify)
-
 ## VER-047 - The Linux VSS end-to-end tests never run the production resolver
 
 The `hodd-test` driver's fake VSS set hands the worker `ResolverSpec::Live` (the remapping
 `Prefix` kind and the public `PrefixResolver` are gone), so `vss_modes_and_release`,
-`vss_release_is_bounded`, `worker_deadline_stop`, `stalled_worker_stdin_is_supervised` and
+`vss_release_is_bounded`, the tests of a stopped or stalled worker and
 `expired_hook_budget_skips_vss_and_worker` prove the supervisor's side only (modes, complete
 after commit, abort otherwise, bounded release). The production path, `ShadowMap` serde through
 the job, `validate` on decode, "never fall back to the live path" and mount crossing by target, is
@@ -146,17 +154,6 @@ proven by writing a message near that size to the real log. The `eventlog.rs` mo
 event per run with ids 1000 to 1003; only 1000 has been seen on a real Windows log, and its id was
 not checked. The hunter reads the doc as plausible but unproven, the gap being in the tests, the
 shape AGENTS.md warns about. (binary-reporting)
-
-## VER-074 - Smaller test cost items in rest.rs and rest_server.rs
-
-- `rest.rs` tests build a fresh `RestBackend` (a ureq agent) and a
-  thread-per-server for each reply variant, about 40 in total: cheap enough, but
-  `read_full_takes_only_the_file` and `read_full_into_streams...` cover the broken-body retry
-  twice with identical replies.
-- The tests in `rest_server.rs` that need a real rest-server each start their own and repeat the
-  setup. The cost is justified, but a shared server per test binary would save start-up time.
-
-(binary-reporting)
 
 ## VER-080 - The smoke's production guard is endpoint equality, not repository identity
 
@@ -221,28 +218,6 @@ The parser tests now use buffers hand-built from the documented layout. Bytes ca
 `FSCTL_GET_REPARSE_POINT` for a junction, absolute and relative symlink and a volume mount, tested
 against hodd-vss `parse_reparse_link` directly, would prove the reading against real output.
 (source)
-
-## VER-060 - Remaining weak e2e observables
-
-Hook kill on interrupt, two-process lock exclusion and the remaining `HODD_RESULT` values are now
-tested on Linux. Still open: Windows lock contention and after-hook cases, `worker_inherits_verbosity`
-matching a debug log prefix, and `interrupt_does_not_stop_a_running_cleanup_hook` relying on a
-300 ms pause that can expire under load before the supervisor sees the signal.
-(binary-control, binary-reporting)
-
-## VER-062 - Worker deadline tests still wait real time
-
-Hook budget and release timeouts are shortened. `worker_deadline_stop` (two 6 s passes) and
-`stalled_worker_stdin_is_supervised` (8 s plus a 15 s guard) still wait real deadlines, as do the
-PowerShell lifecycle cases; a test clock across supervisor and worker would remove most of it.
-(binary-control, binary-reporting)
-
-## VER-075 - rest-server's 500-after-store is proven only where the runner is unprivileged
-
-Re-uploading an existing index to the real append-only server is now tested (403, original
-bytes kept), and a sync failure test expects 500 with the bytes still readable. That case skips
-when the process can read a mode 0300 directory, so on a privileged runner it proves nothing.
-(binary-reporting)
 
 ## VER-011 - Windows restore shapes not yet covered
 
@@ -310,8 +285,8 @@ hook. These passed in run 51465912829 at b47c179. Run 51694045963 passed
 moved from the harness to `hodd-fixture`; the cleanup cases passed with it in run 52705107225
 at 7fa294f. The close cases now also fail if status calls the run log incomplete, as it falsely
 did when the hook had used up the close deadline. That check has not run on Windows yet.
-`cleanup-interrupt` has no direct acknowledgement that the
-handler ran before release, and the close cases need a classic console window, so pseudoconsole
+`cleanup-interrupt` now releases the hook only once the supervisor has logged that the interrupt
+leaves it running, which has not run on Windows either. The close cases need a classic console window, so pseudoconsole
 behaviour is uncovered.
 
 Of the steps before the worker that the supervisor gives up on (`step::wait_for`), only one Ctrl-C during the

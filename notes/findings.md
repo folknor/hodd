@@ -111,25 +111,6 @@ large the report gets.
 **Fix:** none decided.
 **Footprint:** `src/supervisor.rs`, `src/status.rs`.
 
-## LAT-147 - Directory markers and unchanged files take the slots of the file readers
-
-**Sources:** swarm work on pipeline memory (implementer). **Evidence:** seen with the pipeline benchmark and read in
-source. The cost to a real backup was not measured.
-**When:** now. It takes few changed files per directory and files long enough for the reading to matter, such as a
-directory for each virtual disk, database or mail store.
-
-`Archiver::walk` sends every walk item through `ordered_map`: files to read, and also the begin and end marker of each
-directory, symlinks and files whose content comes from the parent. A reader holds its slot from the pull of an item to
-its ordered yield. One that draws a marker is done at once but then waits for every item before it, so it reads nothing
-meanwhile. Long files in directories of their own are read one at a time, and the data packer gets one stream. The
-output is right; only throughput is lost.
-
-**Fix:** let items without content pass the readers without a slot, for instance through an ordered buffer beside the
-results with a bound of its own. A waiting directory marker can carry the bytes of a marked parent tree, so the account
-of those in `parallelism/budget.rs` has to include the buffer.
-**Footprint:** `repo/pipeline.rs`, `repo/archiver.rs`, `repo/parallelism/budget.rs`.
-**Existing entries:** DES-009.
-
 ## LAT-148 - A writer status gather that fails partway loses the writers already read
 
 **Sources:** swarm work on writer findings (implementer's spar partner). **Evidence:** read in source, not run.
@@ -141,7 +122,6 @@ was unavailable, not which writer had failed. The same holds at Prepare, Snapsho
 
 **Fix:** none decided. It has to say how Prepare and Snapshot treat an incomplete list.
 **Footprint:** `crates/hodd-vss/src/win/status.rs`, `crates/hodd-vss/src/types.rs`, `crates/hodd-vss/src/writer.rs`.
-**Existing entries:** DEF-041.
 
 # Part 2: waits on, or resolved by, new work
 

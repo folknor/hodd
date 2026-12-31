@@ -800,8 +800,8 @@ The 2026-12-13 verification hunt adds: `failure_after_prepare_aborts` cannot see
 named for. The fault fires after `PrepareForBackup` and before `DoSnapshotSet`
 (`win/requester.rs`), when no deletion is owed, so no shadow copy exists and
 `teardown` never calls DeleteSnapshots. The test asserts only that the error kind is the injected one
-and that `err.cleanup.is_empty()` (AbortBackup returned success); it does not prove abort reached
-the writers and cannot detect a leaked shadow, since none can exist. Never exercised on Windows:
+and that the failed attempt's `cleanup` is empty (AbortBackup returned success); it does not prove
+abort reached the writers and cannot detect a leaked shadow, since none can exist. Never exercised on Windows:
 failure after `DoSnapshotSet` (`SetOwed::Created`: a Snapshot-phase writer verdict,
 `verify_root`, `GetSnapshotProperties`, `BadTimestamp`, the `FinishCreate` budget), where
 the deletion runs inside `attempt` teardown; unresolved creation after a timeout; and the retry

@@ -400,6 +400,12 @@ in this directory, copied from upstream). hodd's changes are under the same term
   start, so hodd's REST backend sends a pack again after a lost reply or a redirect without
   a copy of it in one piece. A read fills its buffer across the blobs, and
   `BytesListReader::next_is` compares a read-back with them in place.
+- `Repository::lock` takes a shared restic lock (`FileType::Lock`, `LockFile`), which upstream
+  does not have. `RepositoryLock` refreshes, confirms and releases it, and can prove that the repository was
+  locked without a gap: a new lock file takes over only after one listing showed both, and each file is sent
+  once, so a removed one does not return. It needs a backend that does not retry. As in
+  restic, an exclusive lock of any age refuses, an empty lock file is ignored, and one that
+  cannot be read is an error. Locks of others are never deleted.
 - After a successful index load, `Repository::to_indexed_ids` evicts packs cached before
   the load that no index file names, as restic does. Live, delete-marked and recover-marked
   references all preserve cache entries. `OpenStatus` retains the disk cache for this
@@ -558,11 +564,16 @@ in this directory, copied from upstream). hodd's changes are under the same term
   `BackupOptions::cancellation` takes a public `ArchiveCancellation` handle that sets
   the same flag from outside, checked before the archive starts and again after the
   index is saved, before the snapshot write.
-- The pipeline uses scoped threads and bounded standard library channels.
+- The pipeline uses scoped threads and standard library channels. Each channel is bounded,
+  or what enters it is.
   In `pipeline.rs`, each file reader or compressor
-  reserves one slot before pulling input and announces it in input order.
-  The slot stays occupied until ordered yield, even if later results finish
-  first. Yield proceeds independently of further input. Each readahead runs its
+  reserves a place before pulling input and announces it in input order.
+  The place stays occupied until ordered yield, even if later results finish
+  first. The compressors have one place each, in common, since a result is a stored blob. The file
+  readers share a window of many (`FILE_WINDOW_ITEMS`, `FILE_WINDOW_BYTES`): their results
+  hold no content, so a reader leaves one there and goes on past directory markers, reused
+  files and short files behind a long file, until the window is full.
+  Yield proceeds independently of further input. Each readahead runs its
   input on a thread of its own and stops on cancellation or a failed handoff.
   The source walk and the match against the parent, which reads the parent's trees,
   each run in one with a short queue (`WALK_QUEUE`), so that they overlap each other and
