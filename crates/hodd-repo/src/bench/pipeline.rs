@@ -708,6 +708,10 @@ fn run_fixture(
     );
     let delay = Duration::from_millis(fixture.gate_ms);
     let config = repository_config(&fixture)?;
+    let plan = Plan {
+        files: cycles * fixture.sizes.len(),
+        bytes: cycles as u64 * fixture.sizes.iter().map(|&size| size as u64).sum::<u64>(),
+    };
     let source = Source {
         files: cycles * fixture.sizes.len(),
         nested: fixture.nested,
@@ -721,6 +725,7 @@ fn run_fixture(
         },
     };
     let bench = Bench {
+        plan,
         source,
         scenario,
         delay,
@@ -752,8 +757,41 @@ fn run_fixture(
     Ok(report)
 }
 
+// Keep the requested totals independent of how many entries Source builds.
+struct Plan {
+    files: usize,
+    bytes: u64,
+}
+
+impl Plan {
+    fn check(&self, work: &Value) -> Result<()> {
+        ensure!(
+            work["file_opens"].as_u64() == Some(self.files as u64),
+            "pipeline source work file count did not match plan"
+        );
+        ensure!(
+            work["chunk_bytes"].as_u64() == Some(self.bytes),
+            "pipeline source work byte count did not match plan"
+        );
+        Ok(())
+    }
+}
+
+fn check_cancel<T>(reached: bool, outcome: RusticResult<T>) -> Result<()> {
+    ensure!(
+        reached,
+        "archive did not reach the requested cancellation gate"
+    );
+    ensure!(
+        outcome.is_err_and(|error| error.to_string().contains(INJECTED_FAILURE)),
+        "archive did not return the injected cancellation failure"
+    );
+    Ok(())
+}
+
 /// What every archive of one run shares.
 struct Bench {
+    plan: Plan,
     source: Source,
     scenario: Scenario,
     delay: Duration,
@@ -810,29 +848,12 @@ impl Bench {
         )?;
         let (outcome, end) = archive_clean(archive, source)?;
         let rss_after = rss_bytes()?;
+        let source_work = observer.source.report();
         if self.scenario == Scenario::Cancel {
-            ensure!(
-                sink.cancel_gate_reached.load(Relaxed),
-                "archive did not reach the requested cancellation gate"
-            );
-            ensure!(
-                outcome.is_err_and(|error| error.to_string().contains(INJECTED_FAILURE)),
-                "archive did not return the injected cancellation failure"
-            );
+            check_cancel(sink.cancel_gate_reached.load(Relaxed), outcome)?;
         } else {
             _ = outcome?;
-        }
-        let planned_bytes = source.files / source.sizes.len() * source.sizes.iter().sum::<usize>();
-        let source_work = observer.source.report();
-        if self.scenario != Scenario::Cancel {
-            ensure!(
-                source_work["file_opens"].as_u64() == Some(source.files as u64),
-                "pipeline source work file count did not match plan"
-            );
-            ensure!(
-                source_work["chunk_bytes"].as_u64() == Some(planned_bytes as u64),
-                "pipeline source work byte count did not match plan"
-            );
+            self.plan.check(&source_work)?;
         }
         let stalls = sink
             .stalls
@@ -845,8 +866,8 @@ impl Bench {
         );
         Ok(json!({
             "scenario": self.scenario.name(),
-            "planned_files": source.files,
-            "planned_bytes": planned_bytes,
+            "planned_files": self.plan.files,
+            "planned_bytes": self.plan.bytes,
             "archive_seconds": (end - start).as_secs_f64(),
             "source": source_work,
             "workers_and_map_windows": {
@@ -907,6 +928,48 @@ mod tests {
         };
         let cycles = fixture.cycles;
         run_fixture(fixture, scenario, cycles, Parallelism::for_cores(4))
+    }
+
+    #[test]
+    fn steady_checks_every_cycle() -> Result<()> {
+        let report = small(Scenario::Steady)?;
+        assert_eq!(report["planned_files"], 256);
+        assert_eq!(report["planned_bytes"], 1_785_856);
+        let plan = Plan {
+            files: 256,
+            bytes: 1_785_856,
+        };
+        let mut work = report["source"].clone();
+        plan.check(&work)?;
+        for (field, reason) in [("file_opens", "file count"), ("chunk_bytes", "byte count")] {
+            let actual = work[field].take();
+            work[field] = json!(actual.as_u64().unwrap() - 1);
+            assert!(plan.check(&work).unwrap_err().to_string().contains(reason));
+            work[field] = actual;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_requires_both_backlog_and_injected_error() -> Result<()> {
+        _ = small(Scenario::Cancel)?;
+        let injected = RusticError::new(ErrorKind::Backend, INJECTED_FAILURE);
+        assert!(
+            check_cancel::<()>(false, Err(injected))
+                .unwrap_err()
+                .to_string()
+                .contains("gate")
+        );
+        let other = RusticError::new(ErrorKind::Backend, "another failure");
+        for outcome in [Ok(()), Err(other)] {
+            assert!(
+                check_cancel(true, outcome)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("injected")
+            );
+        }
+        Ok(())
     }
 
     /// The slots the payload budget counts are the ones the pipeline has. The numbers are
