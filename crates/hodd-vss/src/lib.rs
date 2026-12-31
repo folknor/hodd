@@ -48,6 +48,9 @@ mod reply;
 // The retry loop is driven by the Windows requester; on other targets only its tests use it.
 #[cfg(any(windows, test))]
 mod retry;
+// Only the Windows requester has a set to serve; on other targets only its tests use it.
+#[cfg(any(windows, test))]
+mod serve;
 mod types;
 mod writer;
 

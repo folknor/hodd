@@ -2,8 +2,8 @@
 //! `scripts/windows-vss.ps1` on a disposable, elevated Windows VM. For the
 //! two-hop case, set `HODD_VSS_MOUNT_FIXTURE` to a directory containing a volume
 //! mounted at `v1`, a second volume mounted at `v1\v2`, and a readable
-//! `v1\v2\probe.txt`. The test skips without a fixture. A configured fixture
-//! must support all three volumes in one set.
+//! `v1\v2\probe.txt`. The test fails without a fixture, and the script leaves it
+//! out where none is set. The host must support all three volumes in one set.
 //! The script enables `fault-injection` for the abort case. Injection is scoped
 //! to that request. Tests that need the requester's internals, such as the one for
 //! dropping a set, are library tests the script runs as well. SQL coverage lives in `scripts/windows-sql.ps1`.
@@ -165,10 +165,11 @@ fn inventory_has_valid_writer_identities() -> anyhow::Result<()> {
 #[test]
 #[ignore = "needs an elevated Windows VM and an explicit two-hop volume-mount fixture"]
 fn two_hop_mount_resolves_to_child_shadow() -> anyhow::Result<()> {
-    let Some(dir) = std::env::var_os("HODD_VSS_MOUNT_FIXTURE").filter(|dir| !dir.is_empty()) else {
-        eprintln!("SKIP two-hop mount test: set HODD_VSS_MOUNT_FIXTURE");
-        return Ok(());
-    };
+    // Not a skip: the harness would count it as passed and hide the reason. Whoever runs the
+    // ignored tests without a fixture leaves this one out by name.
+    let dir = std::env::var_os("HODD_VSS_MOUNT_FIXTURE")
+        .filter(|dir| !dir.is_empty())
+        .context("set HODD_VSS_MOUNT_FIXTURE to a supported two-hop mount fixture")?;
     let _vss = VSS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

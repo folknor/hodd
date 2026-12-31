@@ -354,7 +354,7 @@ pub(crate) fn plan<T: Topology>(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::path::{parse, split_components};
+    use crate::path::{parse, split_components, wide_eq_ascii_ci};
 
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
@@ -390,6 +390,8 @@ pub(crate) mod tests {
         }
     }
 
+    /// Like Windows, it finds a volume by its name in any case. Folders are given in their
+    /// on-disk spelling, which the planner compares exactly.
     impl Topology for FakeTopo {
         type Error = String;
         fn mount_folders(&mut self, volume: &[u16]) -> Result<MountFolders<String>, String> {
@@ -398,7 +400,7 @@ pub(crate) mod tests {
                 located: self
                     .mounts
                     .iter()
-                    .filter(|m| m.0 == volume)
+                    .filter(|m| wide_eq_ascii_ci(&m.0, volume))
                     .map(|m| MountFolder {
                         path: split_components(&m.1),
                         target: Ok(m.2.clone()),
@@ -406,7 +408,7 @@ pub(crate) mod tests {
                     .chain(
                         self.unreadable
                             .iter()
-                            .filter(|m| m.0 == volume)
+                            .filter(|m| wide_eq_ascii_ci(&m.0, volume))
                             .map(|m| MountFolder {
                                 path: split_components(&m.1),
                                 target: Err("no target".to_string()),
@@ -416,7 +418,7 @@ pub(crate) mod tests {
                 unlocated: self
                     .unlocated
                     .iter()
-                    .filter(|u| u.0 == volume)
+                    .filter(|u| wide_eq_ascii_ci(&u.0, volume))
                     .map(|u| Unlocated {
                         depth: u.1,
                         ancestor: split_components(&u.2),
@@ -429,12 +431,12 @@ pub(crate) mod tests {
             Ok(self
                 .aliases
                 .iter()
-                .find(|a| a.0 == name)
+                .find(|a| wide_eq_ascii_ci(&a.0, name))
                 .map_or_else(|| name.to_vec(), |a| a.1.clone()))
         }
         fn is_supported(&mut self, volume: &[u16]) -> Result<bool, String> {
             self.probes.push(volume.to_vec());
-            Ok(!self.unsupported.iter().any(|u| u == volume))
+            Ok(!self.unsupported.iter().any(|u| wide_eq_ascii_ci(u, volume)))
         }
     }
 
@@ -614,6 +616,60 @@ pub(crate) mod tests {
         t.alias(V3, V1);
         let e = plan_for(&mut t, &[(r"C:\", V1, "")]).expect_err("planning fails");
         assert!(matches!(e, PlanError::MountCycle { volume } if volume == w(V1)));
+    }
+
+    /// A mount or a root can spell a volume name in another case than the volume's own mounts
+    /// are listed under.
+    #[test]
+    fn volume_names_match_in_any_case() {
+        let (v1, v2, v3) = (
+            &V1.to_ascii_uppercase(),
+            &V2.to_ascii_uppercase(),
+            &V3.to_ascii_uppercase(),
+        );
+        let v4 = &V3.replace('3', "4");
+        let whole = |t: &mut FakeTopo| plan_for(t, &[(r"C:\", v1, "")]);
+
+        // Directly, and by another name of the volume.
+        for target in [v2, v3] {
+            let mut t = FakeTopo::default();
+            t.mount(V1, r"a\", target);
+            t.mount(V1, r"b\", V2);
+            t.mount(V2, r"n\", v4);
+            t.alias(V3, V2);
+            let p = whole(&mut t).expect("planning succeeds");
+            assert_eq!(p.volumes.len(), 3, "{target}");
+            assert!(p.captured(&w(v4)).is_some(), "{target}");
+
+            t.unsupported(V2);
+            let e = whole(&mut t).expect_err("planning fails");
+            assert!(matches!(e, PlanError::Unsupported { .. }), "{target}");
+        }
+
+        let mut t = FakeTopo::default();
+        t.mount(V1, r"m\", V2);
+        t.mount(V2, r"back\", v3);
+        t.alias(V3, V1);
+        let e = whole(&mut t).expect_err("planning fails");
+        assert!(matches!(e, PlanError::MountCycle { .. }));
+
+        let mut t = FakeTopo::default();
+        t.unreadable.push((w(V1), w(r"m\")));
+        assert!(whole(&mut t).is_err());
+        let mut t = FakeTopo::default();
+        t.unlocated(V1, 1, "");
+        assert!(whole(&mut t).is_err());
+    }
+
+    /// Both sides are on-disk names, and a directory can be case-sensitive.
+    #[test]
+    fn folders_match_a_scope_in_their_exact_case() {
+        let mut t = FakeTopo::default();
+        t.mount(V1, r"Data\m\", V2);
+        t.mount(V1, r"DATA\m\", V3);
+        let p = plan_for(&mut t, &[(r"C:\Data", V1, "Data")]).expect("planning succeeds");
+        assert!(p.captured(&w(V2)).is_some());
+        assert!(p.captured(&w(V3)).is_none());
     }
 
     #[test]

@@ -492,60 +492,62 @@ const MOUNT_BUF: u32 = 32_768;
 /// the input mount path length.
 const VOLUME_NAME_BUF: u32 = 64;
 
+/// Enumerates the mount folders of `volume` (a canonical name).
+fn mount_folders(volume: &[u16], budget: &Budget) -> Result<MountFolders<Error>, Error> {
+    struct Find(HANDLE);
+    impl Drop for Find {
+        fn drop(&mut self) {
+            // SAFETY: a valid find handle we own.
+            let _ = unsafe { FindVolumeMountPointClose(self.0) };
+        }
+    }
+    let mut out = MountFolders {
+        located: Vec::new(),
+        unlocated: Vec::new(),
+    };
+    let z = nul_terminated(volume);
+    let mut buf = vec![0u16; MOUNT_BUF as usize];
+    let first = budget.win32("FindFirstVolumeMountPointW", volume, || {
+        // SAFETY: NUL-terminated root, buffer length in characters.
+        let h = unsafe { FindFirstVolumeMountPointW(z.as_ptr(), buf.as_mut_ptr(), MOUNT_BUF) };
+        if h == INVALID_HANDLE_VALUE {
+            return end_of_mounts(io::Error::last_os_error()).map(|()| None);
+        }
+        Ok(Some(Find(h)))
+    })?;
+    let Some(find) = first else {
+        return Ok(out);
+    };
+    loop {
+        // SAFETY: the API wrote a NUL-terminated string into `buf`.
+        let folder = unsafe { from_pwstr(buf.as_ptr()) };
+        match find_mount_folder(volume, &folder, budget)? {
+            Ok(folder) => out.located.push(folder),
+            Err(folder) => {
+                // Debug only: the planner returns the error if the folder matters.
+                log::debug!("mount folder not located: {}", folder.error);
+                out.unlocated.push(folder);
+            }
+        }
+        let more = budget.win32("FindNextVolumeMountPointW", volume, || {
+            // SAFETY: a live find handle, buffer length in characters.
+            let ok = unsafe { FindNextVolumeMountPointW(find.0, buf.as_mut_ptr(), MOUNT_BUF) };
+            if ok == 0 {
+                return end_of_mounts(io::Error::last_os_error()).map(|()| false);
+            }
+            Ok(true)
+        })?;
+        if !more {
+            return Ok(out);
+        }
+    }
+}
+
 impl Topology for LiveTopology<'_> {
     type Error = Error;
 
     fn mount_folders(&mut self, volume: &[u16]) -> Result<MountFolders<Error>, Error> {
-        let mut out = MountFolders {
-            located: Vec::new(),
-            unlocated: Vec::new(),
-        };
-        struct Find(HANDLE);
-        impl Drop for Find {
-            fn drop(&mut self) {
-                // SAFETY: a valid find handle we own.
-                let _ = unsafe { FindVolumeMountPointClose(self.0) };
-            }
-        }
-        let z = nul_terminated(volume);
-        let mut buf = vec![0u16; MOUNT_BUF as usize];
-        let first = self
-            .budget
-            .win32("FindFirstVolumeMountPointW", volume, || {
-                // SAFETY: NUL-terminated root, buffer length in characters.
-                let h =
-                    unsafe { FindFirstVolumeMountPointW(z.as_ptr(), buf.as_mut_ptr(), MOUNT_BUF) };
-                if h == INVALID_HANDLE_VALUE {
-                    return end_of_mounts(io::Error::last_os_error()).map(|()| None);
-                }
-                Ok(Some(Find(h)))
-            })?;
-        let Some(find) = first else {
-            return Ok(out);
-        };
-        loop {
-            // SAFETY: the API wrote a NUL-terminated string into `buf`.
-            let folder = unsafe { from_pwstr(buf.as_ptr()) };
-            match find_mount_folder(volume, &folder, self.budget)? {
-                Ok(folder) => out.located.push(folder),
-                Err(folder) => {
-                    // Debug only: the planner returns the error if the folder matters.
-                    log::debug!("mount folder not located: {}", folder.error);
-                    out.unlocated.push(folder);
-                }
-            }
-            let more = self.budget.win32("FindNextVolumeMountPointW", volume, || {
-                // SAFETY: a live find handle, buffer length in characters.
-                let ok = unsafe { FindNextVolumeMountPointW(find.0, buf.as_mut_ptr(), MOUNT_BUF) };
-                if ok == 0 {
-                    return end_of_mounts(io::Error::last_os_error()).map(|()| false);
-                }
-                Ok(true)
-            })?;
-            if !more {
-                return Ok(out);
-            }
-        }
+        mount_folders(volume, self.budget)
     }
 
     fn canonical_volume(&mut self, name: &[u16]) -> Result<Vec<u16>, Error> {
@@ -657,7 +659,8 @@ mod tests {
         Ok(())
     }
 
-    /// Mounts the volume of the test executable in a folder of its own.
+    /// Mounts the volume of the test executable in two folders of its own, so that the
+    /// enumeration has a first and a next.
     #[test]
     #[ignore = "needs an elevated Windows VM"]
     fn a_mount_folder_gives_its_own_name_and_target() -> anyhow::Result<()> {
@@ -666,24 +669,35 @@ mod tests {
         };
         struct Fixture {
             dir: PathBuf,
-            mount: Vec<u16>,
-            mounted: bool,
+            /// The folders still mounted.
+            mounts: Vec<Vec<u16>>,
+        }
+        impl Fixture {
+            /// Tries every folder and returns the last failure.
+            fn unmount(&mut self) -> anyhow::Result<()> {
+                let mut result = Ok(());
+                self.mounts.retain(|mount| {
+                    // SAFETY: NUL-terminated.
+                    if unsafe { DeleteVolumeMountPointW(mount.as_ptr()) } != 0 {
+                        return false;
+                    }
+                    let e = io::Error::last_os_error();
+                    result = Err(anyhow::anyhow!("could not unmount {}: {e}", lossy(mount)));
+                    true
+                });
+                result
+            }
         }
         impl Drop for Fixture {
             fn drop(&mut self) {
                 // Only the link and empty directories are removed, one by one. A folder that
                 // stays mounted is left alone.
                 let _ = std::fs::remove_dir(self.dir.join("link"));
-                // SAFETY: NUL-terminated.
-                if self.mounted && unsafe { DeleteVolumeMountPointW(self.mount.as_ptr()) } == 0 {
-                    eprintln!(
-                        "could not unmount {}: {}",
-                        lossy(&self.mount),
-                        io::Error::last_os_error()
-                    );
+                if let Err(e) = self.unmount() {
+                    eprintln!("{e}");
                     return;
                 }
-                for name in [r"Parent\Mount", "Parent", ""] {
+                for name in [r"Parent\Mount", r"Parent\Second", "Parent", ""] {
                     let _ = std::fs::remove_dir(self.dir.join(name));
                 }
             }
@@ -693,24 +707,25 @@ mod tests {
         let exe = std::env::current_exe()?;
         let parent = exe.parent().expect("test executable has a parent");
         let dir = parent.join(format!("vss-mount-folder-{}", std::process::id()));
-        let folder = dir.join("Parent").join("Mount");
         // Fails on a directory left by another run, which may hold a mount.
         std::fs::create_dir(&dir)?;
-        std::fs::create_dir_all(&folder)?;
-        let mut mount = wide(&folder);
-        mount.extend([BACKSLASH, 0]);
         let mut fixture = Fixture {
             dir,
-            mount,
-            mounted: false,
+            mounts: Vec::new(),
         };
         let budget = Budget::until(Instant::now() + Duration::from_secs(30));
         let source = discover(&parse(&wide(&fixture.dir))?, &budget)?;
         let volume = nul_terminated(&source.volume);
-        // SAFETY: NUL-terminated paths, each with its trailing separator.
-        let ok = unsafe { SetVolumeMountPointW(fixture.mount.as_ptr(), volume.as_ptr()) };
-        anyhow::ensure!(ok != 0, "{}", io::Error::last_os_error());
-        fixture.mounted = true;
+        for name in ["Mount", "Second"] {
+            let folder = fixture.dir.join("Parent").join(name);
+            std::fs::create_dir_all(&folder)?;
+            let mut mount = wide(&folder);
+            mount.extend([BACKSLASH, 0]);
+            // SAFETY: NUL-terminated paths, each with its trailing separator.
+            let ok = unsafe { SetVolumeMountPointW(mount.as_ptr(), volume.as_ptr()) };
+            anyhow::ensure!(ok != 0, "{}", io::Error::last_os_error());
+            fixture.mounts.push(mount);
+        }
         std::os::windows::fs::symlink_dir(fixture.dir.join("Parent"), fixture.dir.join("link"))?;
 
         let below = |tail: &str| {
@@ -732,6 +747,15 @@ mod tests {
             let target = found.target?;
             assert_eq!(canonical_volume(&target, &budget)?, source.volume);
         }
+        // The volume may hold other mounts, but each of these is enumerated once.
+        let mut all = mount_folders(&source.volume, &budget)?.located;
+        for name in [r"Parent\Mount", r"Parent\Second"] {
+            let own = split_components(&below(name));
+            let found: Vec<_> = all.extract_if(.., |f| f.path == own).collect();
+            let [found] = <[_; 1]>::try_from(found)
+                .map_err(|found| anyhow::anyhow!("{name} enumerated {} times", found.len()))?;
+            assert_eq!(canonical_volume(&found.target?, &budget)?, source.volume);
+        }
         // Through a link the same folder opens, but its name proves nothing.
         let Err(found) = find_mount_folder(&source.volume, &below(r"link\Mount\"), &budget)? else {
             panic!("located through a link");
@@ -745,6 +769,7 @@ mod tests {
             error.kind,
             ErrorKind::Win32 { source, .. } if source.kind() == io::ErrorKind::InvalidData
         ));
-        Ok(())
+        // Here and not only on drop, so that a mount left behind fails the test.
+        fixture.unmount()
     }
 }

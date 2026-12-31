@@ -1,28 +1,29 @@
-//! The worker thread: COM setup, command loop and the abort path.
+//! The worker thread: COM setup and the create. [`serve`] has what follows it.
 
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
 use super::com::{Budget, ComGuard};
 use super::requester;
+use super::session::Session;
 use crate::error::{CleanupIssue, CreateError, Error, ErrorKind};
 use crate::path::ParsedPath;
 use crate::reply::Reply;
+use crate::serve::{Command, LiveSet, serve};
 use crate::types::{Completion, Created, SnapshotOptions};
 use windows_sys::Win32::System::SystemInformation::{
     IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_UNKNOWN,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
 
-/// A command from the handle, with the channel its outcome goes back on.
-pub(super) enum Command {
-    Complete {
-        deadline: Instant,
-        reply: Reply<Completion>,
-    },
-    Abort {
-        reply: Reply<Vec<CleanupIssue>>,
-    },
+impl LiveSet for Session<'_> {
+    fn complete(self, deadline: Instant) -> Completion {
+        Session::complete(self, &Budget::until(deadline))
+    }
+
+    fn teardown(self) -> Vec<CleanupIssue> {
+        Session::teardown(self)
+    }
 }
 
 // IsWow64Process2 reports IMAGE_FILE_MACHINE_UNKNOWN for pProcessMachine when the
@@ -63,8 +64,7 @@ fn is_native_requester(
 }
 
 /// Thread body. The detached worker returns outcomes through replies, and a reply nobody
-/// takes logs itself. The session logs its teardown. No test covers the teardown before
-/// handoff.
+/// takes logs itself. The session logs its teardown.
 pub(super) fn run(
     roots: &[ParsedPath],
     opts: &SnapshotOptions,
@@ -87,33 +87,14 @@ pub(super) fn run(
         #[cfg(all(test, feature = "fault-injection"))]
         None,
     );
-    let session = match created {
+    match created {
         Ok((session, mut created)) => {
             created.history.com_security_fixed = com.security_fixed;
-            if let Err(unread) = ready.send(Ok(created)) {
-                // Tear down first: nothing else is left to do for the caller.
-                session.teardown();
-                drop(unread);
-                return;
-            }
-            session
+            serve(session, Ok(created), ready, commands);
         }
         Err(mut e) => {
             e.history.com_security_fixed = com.security_fixed;
             drop(ready.send(Err(e)));
-            return;
-        }
-    };
-    match commands.recv() {
-        // The finish budget is the caller's deadline alone, never the create options: the
-        // create's time-left cap says nothing about how long the finish may take.
-        Ok(Command::Complete { deadline, reply }) => {
-            drop(reply.send(session.complete(&Budget::until(deadline))));
-        }
-        Ok(Command::Abort { reply }) => drop(reply.send(session.teardown())),
-        // Handle dropped: nobody is left to receive the issues.
-        Err(_) => {
-            session.teardown();
         }
     }
 }

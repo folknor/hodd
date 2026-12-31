@@ -19,10 +19,10 @@ use std::time::{Duration, Instant};
 use crate::error::{CleanupIssue, CreateError, Error, ErrorKind};
 use crate::path;
 use crate::reply::{LogUnread, Notify, Reply, Unread, published_failure};
+use crate::serve::Command;
 use crate::types::{Completion, Created, SnapshotOptions};
 use com::Budget;
 pub use volume::probe_ancestor;
-use worker::Command;
 
 fn worker_panic(payload: &(dyn Any + Send)) -> ErrorKind {
     let message = if let Some(message) = payload.downcast_ref::<String>() {
@@ -278,44 +278,31 @@ mod tests {
     use super::com::{ComGuard, hres};
     use super::session::Session;
     use super::sys::VSS_E_OBJECT_NOT_FOUND;
+    use crate::serve::serve;
     use crate::writer::{OtherWriters, WriterPolicy};
 
-    /// Dropping the handle leaves no snapshot behind once the worker is done. A second
-    /// requester asks VSS for each id, and must have found it while the set was alive.
-    #[test]
-    #[ignore = "needs an elevated Windows VM"]
-    fn dropping_the_set_deletes_its_snapshots() -> anyhow::Result<()> {
-        let exe = std::env::current_exe()?;
-        let root = exe.parent().expect("the executable has a parent directory");
-        let opts = SnapshotOptions::new(WriterPolicy {
+    fn opts() -> SnapshotOptions {
+        SnapshotOptions::new(WriterPolicy {
             required: Vec::new(),
             others: OtherWriters::Warn,
-        });
-        let com = ComGuard::init()?;
-        let budget = Budget::until(Instant::now() + Duration::from_secs(60));
-        let observer = Session::observer(&com, &budget)?;
+        })
+    }
 
-        let (creating, worker) = SnapshotSet::start_inner(&[root], &opts, None, None)?;
-        let set = creating.wait_to_end()?;
-        let ids: Vec<GUID> = set
-            .created()
-            .snapshots
-            .iter()
-            .map(|s| {
-                let id = s.snapshot_id;
-                GUID::from_values(id.data1, id.data2, id.data3, id.data4)
-            })
-            .collect();
+    /// Runs `end` on the set and requires that it leaves no snapshot behind. `observer`, a
+    /// second requester, asks VSS for each id, and must have found it while the set was alive.
+    fn deletes_snapshots(
+        observer: &Session<'_>,
+        ids: &[GUID],
+        end: impl FnOnce(),
+    ) -> anyhow::Result<()> {
         let visible = ids
             .iter()
             .try_for_each(|&id| observer.snapshot_properties(id, None).map(drop));
-
-        // Join before judging `visible`, so no teardown runs into the next test.
-        drop(set);
-        assert!(worker.join().is_ok(), "the worker catches its own panics");
+        // End the set before judging `visible`, so no teardown runs into the next test.
+        end();
         assert!(!ids.is_empty());
         visible?;
-        for id in ids {
+        for &id in ids {
             let error = observer
                 .snapshot_properties(id, None)
                 .expect_err("the snapshot must be gone");
@@ -328,5 +315,62 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "needs an elevated Windows VM"]
+    fn dropping_the_set_deletes_its_snapshots() -> anyhow::Result<()> {
+        let exe = std::env::current_exe()?;
+        let root = exe.parent().expect("the executable has a parent directory");
+        let com = ComGuard::init()?;
+        let budget = Budget::until(Instant::now() + Duration::from_secs(60));
+        let observer = Session::observer(&com, &budget)?;
+
+        let (creating, worker) = SnapshotSet::start_inner(&[root], &opts(), None, None)?;
+        let set = creating.wait_to_end()?;
+        let ids: Vec<GUID> = set
+            .created()
+            .snapshots
+            .iter()
+            .map(|s| {
+                let id = s.snapshot_id;
+                GUID::from_values(id.data1, id.data2, id.data3, id.data4)
+            })
+            .collect();
+        deletes_snapshots(&observer, &ids, || {
+            drop(set);
+            assert!(worker.join().is_ok(), "the worker catches its own panics");
+        })
+    }
+
+    /// A real set whose handle is gone before the handoff. This shows only that the snapshots
+    /// go: the session would also delete them when dropped. That `serve` asks for the teardown,
+    /// and before it logs the unread value, is tested there.
+    #[test]
+    #[ignore = "needs an elevated Windows VM"]
+    fn a_handle_gone_before_the_handoff_leaves_no_snapshots() -> anyhow::Result<()> {
+        let exe = std::env::current_exe()?;
+        let root = exe.parent().expect("the executable has a parent directory");
+        let root = path::parse(&root.as_os_str().encode_wide().collect::<Vec<_>>())?;
+        let com = ComGuard::init()?;
+        let budget = Budget::until(Instant::now() + CREATE_TIMEOUT);
+        let observer = Session::observer(&com, &budget)?;
+
+        let (session, created) = requester::create(
+            &com,
+            &[root],
+            &opts(),
+            budget,
+            #[cfg(feature = "fault-injection")]
+            None,
+        )?;
+        let ids = session.snapshot_ids().to_vec();
+        let (ready, receiver) = Reply::channel(None);
+        drop(receiver);
+        let (sender, commands) = mpsc::channel();
+        drop(sender);
+        deletes_snapshots(&observer, &ids, || {
+            serve(session, Ok(created), ready, &commands);
+        })
     }
 }
