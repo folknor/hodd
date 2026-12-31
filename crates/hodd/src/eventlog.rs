@@ -56,7 +56,9 @@ pub struct Tail {
 
 #[cfg(any(windows, test))]
 fn message(text: &str, status_path: &Path, tail: Tail) -> serde_json::Result<String> {
-    // The supervisor passes serialized status. Parse only if it needs shortening.
+    // The supervisor passes the pretty status. If that fits it is sent as it is, since
+    // people read it in the event viewer. Otherwise whitespace goes first, and samples only
+    // if the compact form is too long as well.
     if text.encode_utf16().count() <= MAX_MESSAGE {
         return Ok(text.to_owned());
     }
@@ -72,7 +74,8 @@ fn message(text: &str, status_path: &Path, tail: Tail) -> serde_json::Result<Str
     // whether this run published its report; the supervisor says so instead.
     let status_failed = tail.status_failed;
 
-    // Reserve space for both counts using their maximum possible values.
+    // Reserve space for both counts using their maximum possible values. `units` is thus an
+    // upper bound, a few digits above the result at most.
     let mut omitted = json!({
         "errors": status["errors"].as_array().map_or(0, Vec::len),
         "warnings": status["warnings"].as_array().map_or(0, Vec::len),
@@ -265,6 +268,27 @@ mod tests {
             message(&json, Path::new(STATUS_PATH), Tail::default())?,
             json
         );
+        Ok(())
+    }
+
+    /// Whitespace is given up before any diagnostic is.
+    #[test]
+    fn message_stays_pretty_until_only_the_compact_form_fits() -> serde_json::Result<()> {
+        let status = |len: usize| json!({"errors": ["a".repeat(len)], "warnings": []});
+        let overhead = serde_json::to_string_pretty(&status(0))?.len();
+        let send = |text: &str| message(text, Path::new(STATUS_PATH), Tail::default());
+
+        for len in [1, MAX_MESSAGE - overhead] {
+            let fits = serde_json::to_string_pretty(&status(len))?;
+            assert_eq!(fits.len(), overhead + len);
+            assert_eq!(send(&fits)?, fits);
+        }
+
+        let status = status(MAX_MESSAGE - overhead + 1);
+        let too_long = serde_json::to_string_pretty(&status)?;
+        let compact = serde_json::to_string(&status)?;
+        assert!(too_long.len() > MAX_MESSAGE && compact.len() <= MAX_MESSAGE);
+        assert_eq!(send(&too_long)?, compact);
         Ok(())
     }
 

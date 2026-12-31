@@ -12,8 +12,13 @@
 //! builds from before this rule cannot read a journal whose binding does. A line with a
 //! top-level `version` marks any other format, and [`Journal::latest`] refuses the whole
 //! file with [`UnsupportedFormat`] before the run writes anything. An optional entry field
-//! that an older build may ignore, and drop when it compacts, needs no new format. A new
-//! state, or a changed meaning, does. The binding of such a format must carry `version`,
+//! that an older build may ignore and lose needs no new format. A later line that build
+//! appends for the run supersedes the field, and its compaction removes it from the file.
+//! It does not carry the field along, since it may change what the field was about without
+//! knowing it. A new state or quality, or a changed meaning, does need a new format: an
+//! older build cannot read a line with a state or quality it does not know, goes by the
+//! last line of the run that it can read, if any, and drops the unreadable one when it
+//! compacts. The binding of such a format must carry `version`,
 //! be the only binding, and fail to decode as a format 1 binding or entry, and no other
 //! line may decode as a format 1 binding: the builds from before this rule then refuse to
 //! bind the journal, though only after appending their own `started` line.
@@ -177,6 +182,13 @@ pub fn rechecked_runs(entries: &[Entry]) -> BTreeSet<&str> {
 }
 
 /// The newest good run whose snapshot is not known to be gone.
+///
+/// Newest by journal order, not by [`Entry::time`]. A run appends its `started` line before
+/// it can make a snapshot, and the run lock keeps runs apart, so the order is that of the
+/// runs. A run reconciled later keeps its place and gets the time of the matched snapshot,
+/// which agrees with the order if the run itself stamped it and the clock was steady. After
+/// a clock that ran ahead is corrected, the greatest time could keep naming an earlier run
+/// although later ones succeeded.
 pub fn last_success(entries: &[Entry]) -> Option<&Entry> {
     entries
         .iter()
@@ -871,18 +883,21 @@ mod tests {
         Ok(())
     }
 
+    /// The times of the good runs disagree with the journal order, as after a corrected
+    /// clock, and the last of them has neither the greatest nor the smallest: the order
+    /// decides.
     #[test]
-    fn last_success_follows_what_complete_listings_hold() {
-        let good = |id: &str| {
-            let mut e = Entry::at(id, State::Committed, Timestamp::UNIX_EPOCH);
+    fn last_success_follows_what_complete_listings_hold() -> Result<()> {
+        let good = |id: &str, time: &str| -> Result<Entry> {
+            let mut e = Entry::at(id, State::Committed, time.parse()?);
             e.quality = Some(Quality::Complete);
             e.snapshot_id = Some(id.into());
-            e
+            Ok(e)
         };
         let mut entries = vec![
-            good("a"),
-            good("b"),
-            good("c"),
+            good("a", "2026-01-03T00:00:00Z")?,
+            good("b", "2026-01-01T00:00:00Z")?,
+            good("c", "2026-01-02T00:00:00Z")?,
             Entry::at("open", State::Started, Timestamp::UNIX_EPOCH),
         ];
         // Applies a listing; returns the changed runs in order and the last success.
@@ -907,6 +922,43 @@ mod tests {
         assert_eq!(check(&["b", "c"]), ("c".into(), Some("c".into())));
         assert_eq!(check(&["b"]), ("b c".into(), Some("b".into())));
         assert_eq!(check(&[]), ("a b".into(), None));
+        Ok(())
+    }
+
+    /// What the format rule in the module doc rests on: a field this build does not know
+    /// costs nothing but itself, while an unknown state or quality costs the whole line.
+    #[test]
+    fn unknown_fields_are_ignored_and_unknown_values_lose_the_line() -> Result<()> {
+        let d = hodd_test_fixture::TestDir::new()?;
+        let p = StateDir::new(d.path().into()).journal();
+        let mut lock =
+            crate::lock::acquire(&StateDir::new(d.path().into()))?.context("lock is free")?;
+        let j = Journal::new(&mut lock);
+        let started = r#"{"run_id":"r","state":"started","time":"2026-01-01T00:00:00Z"}"#;
+        for (fields, state, unreadable) in [
+            (
+                r#""state":"committed","quality":"complete","later":{"x":1}"#,
+                State::Committed,
+                0,
+            ),
+            (
+                r#""state":"committed","quality":"later""#,
+                State::Started,
+                1,
+            ),
+            (r#""state":"later""#, State::Started, 1),
+        ] {
+            let line = format!(r#"{{"run_id":"r","time":"2026-01-01T01:00:00Z",{fields}}}"#);
+            std::fs::write(&p, format!("{started}\n{line}\n"))?;
+            let read = j.latest()?;
+            assert_eq!(read.warnings.len(), unreadable, "{line}");
+            let [entry] = read.entries.as_slice() else {
+                anyhow::bail!("one run expected for {line}");
+            };
+            assert_eq!(entry.state, state, "{line}");
+            assert_eq!(entry.is_good(), unreadable == 0, "{line}");
+        }
+        Ok(())
     }
 
     /// Any top-level `version` is another format, whatever else the line or the file holds.
