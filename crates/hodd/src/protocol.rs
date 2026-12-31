@@ -822,6 +822,7 @@ pub(crate) mod strict_tests {
                 "drives": [{ "drive": 67, "volume": 0, "rel": [] }],
                 "volumes": [{
                     "name": volume_name(),
+                    "aliases": [],
                     "device": shadow_device(),
                 }],
             },
@@ -875,7 +876,7 @@ pub(crate) mod strict_tests {
             "kind": "shadow",
             "map": { "roots": [{ "drive": 67, "original": [], "volume": 0, "rel": [] }],
                      "drives": [],
-                     "volumes": [{ "name": volume_name(), "device": shadow_device() }] },
+                     "volumes": [{ "name": volume_name(), "aliases": [], "device": shadow_device() }] },
         });
         let shadow: Job = serde_json::from_value(value)?;
         assert!(shadow.check_resolver_roots().is_err());

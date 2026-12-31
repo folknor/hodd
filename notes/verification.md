@@ -123,13 +123,12 @@ proves what. (vss, windows-scripts)
 ## VER-053 - The planner's fake topology and the real one compare differently
 
 `FakeTopo` matches volumes and folders exactly, while `Plan::volume_index` matches volume names
-ASCII case-insensitively. `overlapping_folders_fail_and_duplicates_coalesce` asserts that `M\`
-and `m\` are two distinct edges. On default NTFS they are the same directory, and the real
-`normalized_mount_folder` reads the handle's spelling, so the case arises only on case-sensitive
-directories. The test is correct about the planner's exact-component rule but reflects no
-topology the Windows CI produces, and `LiveTopology` (`win/volume.rs`), which does the
-normalisation, has no test at all. `mount_folder_names_come_from_the_parent_volume_only`
-covers only the pure `mount_folder_components` helper, not the handle-based path. (vss)
+ASCII case-insensitively. The rules for locating an enumerated folder (`plan::locate`,
+`plan::proven_ancestors`) and for volumes with several names are tested against fake answers.
+The handle calls behind them in `win/volume.rs` have two Windows tests, which have not run: the
+ancestor search and the canonical volume name on the test executable, and a volume mounted in a
+folder of its own (`a_mount_folder_gives_its_own_name_and_target`, elevated).
+`LiveTopology::mount_folders`, the enumeration itself, has none. (vss)
 
 ## VER-064 - Assert-Reaped identifies processes by PID only
 

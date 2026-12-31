@@ -177,17 +177,6 @@ fn steps(
         PlanError::MountCycle { volume } => Error::new(ErrorKind::MountCycle {
             volume: lossy(&volume),
         }),
-        PlanError::OverlappingMounts {
-            volume,
-            outer,
-            inner,
-        } => Error::new(ErrorKind::OverlappingMounts {
-            volume: lossy(&volume),
-            folders: Box::new((
-                lossy(&outer.join(&crate::path::BACKSLASH)),
-                lossy(&inner.join(&crate::path::BACKSLASH)),
-            )),
-        }),
     })?;
     session.start_set(budget)?;
     for v in &plan.volumes {

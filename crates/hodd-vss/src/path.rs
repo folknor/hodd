@@ -546,8 +546,18 @@ struct DriveEntry {
 struct VolumeEntry {
     /// `\\?\Volume{g}\`.
     name: Vec<u16>,
+    /// Its other names, in the same form, that planning found stored in mounts.
+    aliases: Vec<Vec<u16>>,
     /// Device path with one trailing `\`.
     device: Vec<u16>,
+}
+
+impl VolumeEntry {
+    fn names(&self) -> impl Iterator<Item = &[u16]> {
+        std::iter::once(&self.name)
+            .chain(&self.aliases)
+            .map(Vec::as_slice)
+    }
 }
 
 /// Where the source roots and the captured volumes are read from.
@@ -558,6 +568,11 @@ struct VolumeEntry {
 /// shadow with its target in hand and looks the volume up by that
 /// ([`ShadowMap::mounted_volume`]). Relocating planned folders by file id would not do: a
 /// folder renamed away and then recreated is in two places, and an id finds one of them.
+///
+/// A volume can have several GUID names, and a mount keeps the one it was made with. Planning
+/// asks Windows which volume each stored name belongs to and lists the name with that volume. A
+/// name first met in the shadow, on a mount that appeared or moved after planning, is not
+/// known here, and the walker reports the mount as not read.
 ///
 /// Every volume listed may be crossed into from any mount point that names it, whether or
 /// not a root lies on it. [`ShadowMap::validate`] checks structure only. That the devices
@@ -620,6 +635,7 @@ impl ShadowMap {
             .enumerate()
             .map(|(i, v)| VolumeEntry {
                 name: v.name.clone(),
+                aliases: v.aliases.clone(),
                 device: device(i),
             })
             .collect();
@@ -689,7 +705,10 @@ impl ShadowMap {
             }
         }
         for (i, v) in self.volumes.iter().enumerate() {
-            if volume_root(&v.name, VERBATIM_PREFIX).is_none() || !v.name.ends_with(&[BACKSLASH]) {
+            if !v
+                .names()
+                .all(|n| volume_root(n, VERBATIM_PREFIX).is_some() && n.ends_with(&[BACKSLASH]))
+            {
                 return Err(format!(
                     "volume {i}: name must be a volume GUID path with one trailing `\\`"
                 ));
@@ -699,9 +718,14 @@ impl ShadowMap {
                     "volume {i}: device must be a GLOBALROOT device with one trailing `\\`"
                 ));
             }
-            if self.volumes[..i]
-                .iter()
-                .any(|o| eq_ascii_ci(&o.name, &v.name) || eq_ascii_ci(&o.device, &v.device))
+            let earlier = &self.volumes[..i];
+            if v.names().enumerate().any(|(n, name)| {
+                earlier
+                    .iter()
+                    .flat_map(VolumeEntry::names)
+                    .chain(v.names().take(n))
+                    .any(|other| eq_ascii_ci(other, name))
+            }) || earlier.iter().any(|o| eq_ascii_ci(&o.device, &v.device))
             {
                 return Err(format!("volume {i}: name or device listed twice"));
             }
@@ -777,7 +801,9 @@ impl ShadowMap {
         self.volumes
             .iter()
             .find(|v| {
-                volume_root(&v.name, VERBATIM_PREFIX).is_some_and(|name| eq_ascii_ci(name, target))
+                v.names()
+                    .filter_map(|n| volume_root(n, VERBATIM_PREFIX))
+                    .any(|name| eq_ascii_ci(name, target))
             })
             .map(|v| v.device.as_slice())
     }
@@ -916,11 +942,19 @@ pub(crate) fn split_volume_path(p: &[u16]) -> Option<(Vec<u16>, Vec<Vec<u16>>)> 
     Some((volume, split_components(rest)))
 }
 
-/// Extracts the normalized mount folder from a no-follow handle's final path.
+/// The volume name (`\\?\Volume{g}\`) stored in the reparse buffer of a volume mount folder.
+/// `None` for a junction or any other reparse point.
 #[cfg(any(windows, test))]
-pub(crate) fn mount_folder_components(volume: &[u16], path: &[u16]) -> Option<Vec<Vec<u16>>> {
-    let (parent, rel) = split_volume_path(path)?;
-    (wide_eq_ascii_ci(&parent, volume) && !rel.is_empty()).then_some(rel)
+pub(crate) fn stored_mount_target(buf: &[u8]) -> Option<Vec<u16>> {
+    let link = parse_reparse_link(buf)?;
+    if link.symlink_flags.is_some() || !is_nt_volume_root(&link.substitute_name) {
+        return None;
+    }
+    let mut name = win32_link_target(&link.substitute_name);
+    if name.last() != Some(&BACKSLASH) {
+        name.push(BACKSLASH);
+    }
+    Some(name)
 }
 
 #[cfg(test)]
@@ -1104,9 +1138,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn reparse_buffer_parsing() {
-        let name = w(r"\??\Volume{abc}\");
+    fn mount_point_buffer(name: &[u16]) -> Vec<u8> {
         let mut buf = Vec::new();
         buf.extend_from_slice(&0xA000_0003u32.to_le_bytes());
         let data_len = u16::try_from(8 + name.len() * 2 + 2).expect("fits u16");
@@ -1117,10 +1149,30 @@ mod tests {
         buf.extend_from_slice(&name_bytes.to_le_bytes());
         buf.extend_from_slice(&(name_bytes + 2).to_le_bytes());
         buf.extend_from_slice(&0u16.to_le_bytes());
-        for c in &name {
+        for c in name {
             buf.extend_from_slice(&c.to_le_bytes());
         }
         buf.extend_from_slice(&[0, 0]);
+        buf
+    }
+
+    #[test]
+    fn stored_mount_targets_are_volume_names() {
+        let nt = V1.replace(r"\\?\", r"\??\");
+        for stored in [nt.as_str(), nt.trim_end_matches('\\')] {
+            let buf = mount_point_buffer(&w(stored));
+            assert_eq!(stored_mount_target(&buf), Some(w(V1)), "{stored}");
+        }
+        for junction in [r"\??\C:\dir", &format!("{nt}dir")] {
+            let buf = mount_point_buffer(&w(junction));
+            assert_eq!(stored_mount_target(&buf), None, "{junction}");
+        }
+    }
+
+    #[test]
+    fn reparse_buffer_parsing() {
+        let name = w(r"\??\Volume{abc}\");
+        let mut buf = mount_point_buffer(&name);
         let link = parse_reparse_link(&buf).expect("mount point link parses");
         assert_eq!(link.substitute_name, name);
         assert!(link.print_name.is_empty());
@@ -1211,6 +1263,16 @@ mod tests {
         rejects("volume listed twice", &|m| {
             m.volumes[1].name = w(&V1.to_ascii_lowercase());
         });
+        rejects("alias of another volume", &|m| {
+            m.volumes[1].aliases.push(w(&V1.to_ascii_lowercase()));
+        });
+        rejects("name of an earlier volume's alias", &|m| {
+            m.volumes[0].aliases = vec![w(V2)];
+        });
+        rejects("alias listed twice", &|m| {
+            m.volumes[0].aliases = vec![w(V3), w(V3)];
+        });
+        rejects("alias form", &|m| m.volumes[0].aliases.push(w("V")));
         rejects("device listed twice", &|m| {
             m.volumes[1].device = w(&String::from_utf16_lossy(&dev(0)).to_ascii_uppercase());
         });
@@ -1347,6 +1409,9 @@ mod tests {
         let mut m = map(&mut topo, &[(r"C:\Data", V1, "Data")]);
         let text = serde_json::to_string(&m)?;
         assert_eq!(serde_json::from_str::<ShadowMap>(&text)?, m);
+        m.volumes[1].aliases.push(w(V3));
+        let text = serde_json::to_string(&m)?;
+        assert_eq!(serde_json::from_str::<ShadowMap>(&text)?, m);
         m.roots[0].volume = 99;
         let text = serde_json::to_string(&m)?;
         assert!(serde_json::from_str::<ShadowMap>(&text).is_err());
@@ -1423,6 +1488,19 @@ mod tests {
         }
         // The volume of a root is a captured volume like any other.
         assert_eq!(m.mounted_volume(&w(V1)), Some(&dev(0)[..]));
+        // A mount made under another name of a captured volume.
+        let mut topo = FakeTopo::default();
+        topo.mount(V1, r"Data\m1\", V3);
+        topo.alias(V3, V2);
+        let aliased = map(&mut topo, &[(r"C:\Data", V1, "Data")]);
+        assert_eq!(aliased.validate(), Ok(()));
+        for target in [V2, V3, V3.trim_end_matches('\\')] {
+            assert_eq!(
+                aliased.mounted_volume(&w(target)),
+                Some(&dev(1)[..]),
+                "{target}"
+            );
+        }
         for other in [V3, &format!("{V2}x"), &format!(r"{V2}\"), r"C:\Data", ""] {
             assert_eq!(m.mounted_volume(&w(other)), None, "{other}");
         }
@@ -1478,16 +1556,5 @@ mod tests {
                 "{attributes:#x} {tag:#x}"
             );
         }
-    }
-
-    #[test]
-    fn mount_folder_names_come_from_the_parent_volume_only() {
-        let final_path = w(&format!(r"{V1}Data\Mount"));
-        assert_eq!(
-            mount_folder_components(&w(V1), &final_path),
-            Some(vec![w("Data"), w("Mount")])
-        );
-        assert_eq!(mount_folder_components(&w(V2), &final_path), None);
-        assert_eq!(mount_folder_components(&w(V1), &w(V1)), None);
     }
 }

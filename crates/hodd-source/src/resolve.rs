@@ -147,8 +147,8 @@ mod tests {
             }],
             "drives": [{ "drive": u16::from(b'C'), "volume": 0, "rel": [] }],
             "volumes": [
-                { "name": volume(1), "device": w(&device(1)) },
-                { "name": volume(2), "device": w(&device(2)) },
+                { "name": volume(1), "aliases": [], "device": w(&device(1)) },
+                { "name": volume(2), "aliases": [], "device": w(&device(2)) },
             ],
         }))?;
         assert_eq!(

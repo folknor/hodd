@@ -14,9 +14,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     FileAttributeTagInfo, FileIdInfo, FindFirstVolumeMountPointW, FindNextVolumeMountPointW,
     FindVolumeMountPointClose, GetDriveTypeW, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, GetVolumeNameForVolumeMountPointW, OPEN_EXISTING, VOLUME_NAME_DOS,
-    VOLUME_NAME_GUID,
+    GetFinalPathNameByHandleW, GetVolumeNameForVolumeMountPointW, MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
+    OPEN_EXISTING, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
 };
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
 
 use super::com::Budget;
@@ -24,9 +26,11 @@ use super::session::Session;
 use crate::error::{Error, ErrorKind};
 use crate::path::{
     Ancestor, BACKSLASH, ParsedPath, classify_ancestor, is_cloud_tag, is_extended_unc_path,
-    mount_folder_components, push_component, split_components, split_volume_path,
+    push_component, split_components, split_volume_path, stored_mount_target, wide_eq_ascii_ci,
 };
-use crate::plan::{MountFolders, SourceRoot, Topology, Unlocated};
+use crate::plan::{
+    MountFolder, MountFolders, SourceRoot, Topology, Unlocated, locate, proven_ancestors,
+};
 use crate::types::BelowPartlyPresent;
 
 #[expect(
@@ -183,7 +187,7 @@ pub(crate) fn discover(root: &ParsedPath, budget: &Budget) -> Result<SourceRoot,
     })?;
     Ok(SourceRoot {
         original: root.clone(),
-        volume,
+        volume: canonical_volume(&volume, budget)?,
         rel,
         file_id: file_id(&h, &original, budget)?,
     })
@@ -324,56 +328,161 @@ pub(crate) struct LiveTopology<'a> {
     pub budget: &'a Budget,
 }
 
-/// Gets the mount directory's own normalized name. In particular, the final component
-/// must be opened without following the reparse point into the mounted volume. Trim
-/// the trailing separator and require the normalized folder to be on the parent volume.
-fn normalized_mount_folder(
+/// The first of the volume's names in the mount manager's cache. Windows documents that as the
+/// answer for a volume with several, and nothing documents which one a final path uses, so every
+/// name goes through here before it stands for a volume.
+fn canonical_volume(name: &[u16], budget: &Budget) -> Result<Vec<u16>, Error> {
+    let z = nul_terminated(name);
+    let mut buf = vec![0u16; VOLUME_NAME_BUF as usize];
+    budget.win32("GetVolumeNameForVolumeMountPointW", name, || {
+        // SAFETY: NUL-terminated input; buffer length in characters.
+        let ok = unsafe {
+            GetVolumeNameForVolumeMountPointW(z.as_ptr(), buf.as_mut_ptr(), VOLUME_NAME_BUF)
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })?;
+    // SAFETY: NUL-terminated on success.
+    Ok(unsafe { from_pwstr(buf.as_ptr()) })
+}
+
+/// The handle's normalized components on `volume` (a canonical name), or `None` if it is on
+/// another volume.
+fn name_on(
     volume: &[u16],
-    folder: &[u16],
+    h: &Handle,
+    path: &[u16],
     budget: &Budget,
-) -> Result<Vec<Vec<u16>>, Error> {
-    let mut path = volume.to_vec();
-    path.extend_from_slice(folder.strip_suffix(&[BACKSLASH]).unwrap_or(folder));
-    let handle = open_no_follow(&path, 0, budget)?;
-    let final_path = query_final_path(&handle, &path, VOLUME_NAME_GUID, budget)?;
-    mount_folder_components(volume, &final_path).ok_or_else(|| {
+) -> Result<Option<Vec<Vec<u16>>>, Error> {
+    let final_path = query_final_path(h, path, VOLUME_NAME_GUID, budget)?;
+    let Some((on, rel)) = split_volume_path(&final_path) else {
+        return Ok(None);
+    };
+    let same =
+        wide_eq_ascii_ci(&on, volume) || wide_eq_ascii_ci(&canonical_volume(&on, budget)?, volume);
+    Ok(same.then_some(rel))
+}
+
+fn is_timeout(e: &Error) -> bool {
+    matches!(&e.kind, ErrorKind::Timeout { .. })
+}
+
+/// The mount folder's own name and stored target, from one handle. The final component is
+/// opened without following it into the mounted volume. The components above it are followed,
+/// so the name is where the open led and not proof of where the folder is ([`locate`]).
+fn open_mount_folder(
+    volume: &[u16],
+    path: &[u16],
+    budget: &Budget,
+) -> Result<MountFolder<Error>, Error> {
+    let handle = open_no_follow(path, 0, budget)?;
+    let name = name_on(volume, &handle, path, budget)?.ok_or_else(|| {
         win32_error(
             FINAL_PATH_OP,
-            &path,
+            path,
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                "mount folder did not resolve to a directory path on its parent volume",
+                "mount folder is not on its parent volume",
             ),
+        )
+    })?;
+    let target = match read_mount_target(&handle, path, budget) {
+        Err(e) if is_timeout(&e) => return Err(e),
+        target => target,
+    };
+    Ok(MountFolder { path: name, target })
+}
+
+fn read_mount_target(h: &Handle, path: &[u16], budget: &Budget) -> Result<Vec<u16>, Error> {
+    const OP: &str = "DeviceIoControl(FSCTL_GET_REPARSE_POINT)";
+    let mut buf = vec![0u8; MAXIMUM_REPARSE_DATA_BUFFER_SIZE as usize];
+    let returned = budget.win32(OP, path, || {
+        let mut returned = 0u32;
+        // SAFETY: output buffer of the stated size; synchronous handle, no OVERLAPPED.
+        let ok = unsafe {
+            DeviceIoControl(
+                h.0,
+                FSCTL_GET_REPARSE_POINT,
+                std::ptr::null(),
+                0,
+                buf.as_mut_ptr().cast(),
+                MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
+                &raw mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(returned)
+    })?;
+    buf.truncate(returned as usize);
+    stored_mount_target(&buf).ok_or_else(|| {
+        win32_error(
+            OP,
+            path,
+            io::Error::new(io::ErrorKind::InvalidData, "not a volume mount folder"),
         )
     })
 }
 
-/// Normalized components of the deepest directory above the mount folder `components` that
-/// can be located. Goes top-down and stops at the first component that fails or has a
-/// [`redirecting_tag`]: a name below one could lead elsewhere and prove nothing about the folder.
+/// [`proven_ancestors`] on the live volume. Stops at the first directory that fails or has a
+/// [`redirecting_tag`]: a name below one could lead elsewhere and prove nothing about the
+/// folder.
 fn located_ancestor(
     volume: &[u16],
     components: &[Vec<u16>],
     budget: &Budget,
 ) -> Result<Vec<Vec<u16>>, Error> {
-    let mut path = volume.to_vec();
-    let mut located = Vec::new();
-    for component in components.iter().take(components.len().saturating_sub(1)) {
-        push_component(&mut path, component);
+    proven_ancestors(components, |prefix| {
+        let mut path = volume.to_vec();
+        for component in prefix {
+            push_component(&mut path, component);
+        }
         let step = open_no_follow(&path, FILE_READ_ATTRIBUTES, budget).and_then(|handle| {
             if redirecting_tag(&handle, &path, budget)?.is_some() {
                 return Ok(None);
             }
-            let final_path = query_final_path(&handle, &path, VOLUME_NAME_GUID, budget)?;
-            Ok(mount_folder_components(volume, &final_path))
+            // On another volume it lies in no directory of this one: the empty name.
+            name_on(volume, &handle, &path, budget).map(|name| Some(name.unwrap_or_default()))
         });
         match step {
-            Ok(Some(name)) => located = name,
-            Err(e) if matches!(&e.kind, ErrorKind::Timeout { .. }) => return Err(e),
-            Ok(None) | Err(_) => break,
+            Err(e) if !is_timeout(&e) => Ok(None),
+            step => step,
         }
-    }
-    Ok(located)
+    })
+}
+
+/// Finds the enumerated `folder` of `volume`. The outer error is a timeout.
+fn find_mount_folder(
+    volume: &[u16],
+    folder: &[u16],
+    budget: &Budget,
+) -> Result<Result<MountFolder<Error>, Unlocated<Error>>, Error> {
+    let mut path = volume.to_vec();
+    path.extend_from_slice(folder.strip_suffix(&[BACKSLASH]).unwrap_or(folder));
+    let components = split_components(folder);
+    let opened = match open_mount_folder(volume, &path, budget) {
+        Err(e) if is_timeout(&e) => return Err(e),
+        opened => opened,
+    };
+    locate(
+        &components,
+        opened,
+        || located_ancestor(volume, &components, budget),
+        || {
+            win32_error(
+                FINAL_PATH_OP,
+                &path,
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the mount folder's own name is not the enumerated one, and no unchanged parent explains it",
+                ),
+            )
+        },
+    )
 }
 
 // Size for a maximum-length extended path including the terminator. The mount
@@ -417,20 +526,12 @@ impl Topology for LiveTopology<'_> {
         loop {
             // SAFETY: the API wrote a NUL-terminated string into `buf`.
             let folder = unsafe { from_pwstr(buf.as_ptr()) };
-            match normalized_mount_folder(volume, &folder, self.budget) {
-                Ok(name) => out.located.push(name),
-                Err(error) if matches!(&error.kind, ErrorKind::Timeout { .. }) => {
-                    return Err(error);
-                }
-                Err(error) => {
+            match find_mount_folder(volume, &folder, self.budget)? {
+                Ok(folder) => out.located.push(folder),
+                Err(folder) => {
                     // Debug only: the planner returns the error if the folder matters.
-                    log::debug!("mount folder not located: {error}");
-                    let components = split_components(&folder);
-                    out.unlocated.push(Unlocated {
-                        depth: components.len(),
-                        ancestor: located_ancestor(volume, &components, self.budget)?,
-                        error,
-                    });
+                    log::debug!("mount folder not located: {}", folder.error);
+                    out.unlocated.push(folder);
                 }
             }
             let more = self.budget.win32("FindNextVolumeMountPointW", volume, || {
@@ -447,27 +548,8 @@ impl Topology for LiveTopology<'_> {
         }
     }
 
-    fn mount_target(&mut self, volume: &[u16], folder: &[u16]) -> Result<Vec<u16>, Error> {
-        let mut full = volume.to_vec();
-        full.extend_from_slice(folder);
-        if full.last() != Some(&BACKSLASH) {
-            full.push(BACKSLASH);
-        }
-        let z = nul_terminated(&full);
-        let mut buf = vec![0u16; VOLUME_NAME_BUF as usize];
-        self.budget
-            .win32("GetVolumeNameForVolumeMountPointW", &full, || {
-                // SAFETY: NUL-terminated input; buffer length in characters.
-                let ok = unsafe {
-                    GetVolumeNameForVolumeMountPointW(z.as_ptr(), buf.as_mut_ptr(), VOLUME_NAME_BUF)
-                };
-                if ok == 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            })?;
-        // SAFETY: NUL-terminated on success.
-        Ok(unsafe { from_pwstr(buf.as_ptr()) })
+    fn canonical_volume(&mut self, name: &[u16]) -> Result<Vec<u16>, Error> {
+        canonical_volume(name, self.budget)
     }
 
     fn is_supported(&mut self, volume: &[u16]) -> Result<bool, Error> {
@@ -504,6 +586,11 @@ mod tests {
         // Ordinary directories lie above the executable, so refusing changes nothing here.
         let below = BelowPartlyPresent::Refuse;
         verify_root(&source, &source.volume, below, &budget)?;
+        // The volume name is the canonical one, and the directories above are found by it.
+        assert_eq!(canonical_volume(&source.volume, &budget)?, source.volume);
+        let above = &source.rel[..source.rel.len() - 1];
+        let found = located_ancestor(&source.volume, &source.rel, &budget)?;
+        assert_eq!(found, above);
         source.file_id[0] ^= 1;
         let error = verify_root(&source, &source.volume, below, &budget).expect_err("ID mismatch");
         assert!(matches!(error.kind, ErrorKind::ShadowRootChanged { .. }));
@@ -567,6 +654,97 @@ mod tests {
         assert!(
             matches!(error.kind, ErrorKind::RootIsReparsePoint { root, .. } if root == to_path(&alias_path))
         );
+        Ok(())
+    }
+
+    /// Mounts the volume of the test executable in a folder of its own.
+    #[test]
+    #[ignore = "needs an elevated Windows VM"]
+    fn a_mount_folder_gives_its_own_name_and_target() -> anyhow::Result<()> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            DeleteVolumeMountPointW, SetVolumeMountPointW,
+        };
+        struct Fixture {
+            dir: PathBuf,
+            mount: Vec<u16>,
+            mounted: bool,
+        }
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                // Only the link and empty directories are removed, one by one. A folder that
+                // stays mounted is left alone.
+                let _ = std::fs::remove_dir(self.dir.join("link"));
+                // SAFETY: NUL-terminated.
+                if self.mounted && unsafe { DeleteVolumeMountPointW(self.mount.as_ptr()) } == 0 {
+                    eprintln!(
+                        "could not unmount {}: {}",
+                        lossy(&self.mount),
+                        io::Error::last_os_error()
+                    );
+                    return;
+                }
+                for name in [r"Parent\Mount", "Parent", ""] {
+                    let _ = std::fs::remove_dir(self.dir.join(name));
+                }
+            }
+        }
+        let wide = |p: &std::path::Path| p.as_os_str().encode_wide().collect::<Vec<u16>>();
+
+        let exe = std::env::current_exe()?;
+        let parent = exe.parent().expect("test executable has a parent");
+        let dir = parent.join(format!("vss-mount-folder-{}", std::process::id()));
+        let folder = dir.join("Parent").join("Mount");
+        // Fails on a directory left by another run, which may hold a mount.
+        std::fs::create_dir(&dir)?;
+        std::fs::create_dir_all(&folder)?;
+        let mut mount = wide(&folder);
+        mount.extend([BACKSLASH, 0]);
+        let mut fixture = Fixture {
+            dir,
+            mount,
+            mounted: false,
+        };
+        let budget = Budget::until(Instant::now() + Duration::from_secs(30));
+        let source = discover(&parse(&wide(&fixture.dir))?, &budget)?;
+        let volume = nul_terminated(&source.volume);
+        // SAFETY: NUL-terminated paths, each with its trailing separator.
+        let ok = unsafe { SetVolumeMountPointW(fixture.mount.as_ptr(), volume.as_ptr()) };
+        anyhow::ensure!(ok != 0, "{}", io::Error::last_os_error());
+        fixture.mounted = true;
+        std::os::windows::fs::symlink_dir(fixture.dir.join("Parent"), fixture.dir.join("link"))?;
+
+        let below = |tail: &str| {
+            let mut path = Vec::new();
+            for c in &source.rel {
+                push_component(&mut path, c);
+            }
+            push_component(&mut path, &tail.encode_utf16().collect::<Vec<_>>());
+            path
+        };
+        let own = split_components(&below(r"Parent\Mount"));
+        // As enumerated, and in another case.
+        for spelling in [r"Parent\Mount\", r"PARENT\mount\"] {
+            let found = find_mount_folder(&source.volume, &below(spelling), &budget)?;
+            let Ok(found) = found else {
+                panic!("{spelling} was not located");
+            };
+            assert_eq!(found.path, own);
+            let target = found.target?;
+            assert_eq!(canonical_volume(&target, &budget)?, source.volume);
+        }
+        // Through a link the same folder opens, but its name proves nothing.
+        let Err(found) = find_mount_folder(&source.volume, &below(r"link\Mount\"), &budget)? else {
+            panic!("located through a link");
+        };
+        assert_eq!(found.ancestor, source.rel);
+        // A link is not a volume mount.
+        let link = wide(&fixture.dir.join("link"));
+        let handle = open_no_follow(&link, 0, &budget)?;
+        let error = read_mount_target(&handle, &link, &budget).expect_err("a link");
+        assert!(matches!(
+            error.kind,
+            ErrorKind::Win32 { source, .. } if source.kind() == io::ErrorKind::InvalidData
+        ));
         Ok(())
     }
 }
