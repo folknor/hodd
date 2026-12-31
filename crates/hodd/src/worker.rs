@@ -606,10 +606,12 @@ fn execute(job: Job, seams: &seams::WorkerSeams) -> Exit {
     }
 
     // Manifest files must be regular files of the stated size in the committed
-    // tree. The snapshot's summary already says whether they went into it. Reading them
-    // back adds that the trees above them can be read, before an after-success hook deletes
-    // a stage or truncates a log. It comes after the commit, so a store that does not answer
-    // cannot cost the backup. The index loaded above predates the backup, so it is reloaded.
+    // tree. The snapshot's summary already says whether they went into it. Looking them up
+    // also follows the index and the trees to each file. If that finds no such file, the
+    // backup is partial, and no after-success hook deletes a stage or truncates a log. It does
+    // not show that the store can return the file (see `check_artifacts`). The commit is
+    // reported first, so a look-up that fails or hangs cannot hide it. The index loaded above
+    // predates the backup, so it is reloaded.
     let artifacts = if job.artifacts.is_empty() || job.dry_run {
         Vec::new()
     } else {
@@ -794,6 +796,15 @@ fn render_warning(what: &str, group: &NoteGroup) -> String {
 /// it is this run's file is the hook's promise. The file cannot show it: a dump that another
 /// job made and handed over is older than the hook too, a copy can keep an old time or get a
 /// new one, and a hook that lists yesterday's dump would also give the right hash for it.
+///
+/// It can pass although the store can no longer supply a pack the file needs. The look-up
+/// starts from the snapshot in memory. The store lists the index files, but verified cache
+/// entries can supply their contents and the trees, including copies kept when this run
+/// uploaded them. The file's content is not read here at all. Reading only the trees past the
+/// cache would not close that gap: a lost tree, or a store that lists indexes for this host but
+/// refuses it every pack, would then stop the hooks, but a lost pack of the content could still
+/// pass. To verify that the store can supply the file, read the published snapshot, the index,
+/// the trees and every data blob of the file from it, past the cache.
 fn check_artifacts(
     artifacts: &[Artifact],
     repo: Repository<IndexedIdsStatus>,
@@ -1072,6 +1083,11 @@ mod tests {
             for problem in problems(repo) {
                 assert!(problem.starts_with(why), "{problem}");
                 assert!(!problem.contains("missing from"), "{problem}");
+                assert_eq!(
+                    problem.contains("could not reload"),
+                    why.contains("could not reload"),
+                    "{problem}"
+                );
             }
         };
         let repo = open()?;
@@ -1086,6 +1102,43 @@ mod tests {
         unverified(
             repo,
             "could not be verified: could not reload the repository index: ",
+        );
+        Ok(())
+    }
+
+    /// The limit that `check_artifacts` documents: the copies the cache kept at upload serve
+    /// the look-up, so it passes without the store's packs.
+    #[test]
+    fn the_artifact_check_passes_on_cached_trees_without_the_stores_packs() -> anyhow::Result<()> {
+        let dir = hodd_test_fixture::TestDir::new()?;
+        let location = dir.path().join("repo");
+        let backend = Arc::new(LocalBackend::new(
+            location.to_str().context("non-UTF-8 repository path")?,
+        ));
+        let options = RepositoryOptions::default().cache_dir(dir.path().join("cache"));
+        let repo = Repository::new(&options, backend)
+            .init("test", &KeyOptions::default(), &ConfigOptions::default())?
+            .to_indexed_ids()?;
+        let snap = repo.archive(
+            &BackupOptions::default(),
+            None,
+            &ChangedFiles,
+            SnapshotOptions::default().to_snapshot()?,
+            &EntryDiagnostics::default(),
+        )?;
+        std::fs::remove_dir_all(location.join(hodd_repo::FileType::Pack.dirname()))?;
+        let artifacts = ["/src/f0", "/src/none"].map(|path| Artifact {
+            path: path.into(),
+            size: 3,
+        });
+        let problems: Vec<_> = check_artifacts(&artifacts, repo, &snap)
+            .into_iter()
+            .map(|check| check.problem.unwrap_or_default())
+            .collect();
+        // The absent file shows that the trees were read.
+        assert_eq!(
+            problems,
+            ["", "missing from the snapshot: `none` not found"]
         );
         Ok(())
     }

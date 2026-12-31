@@ -18,14 +18,15 @@ impl Evidence {
     /// A count or tag that shows something missing always counts. Everything else, a restic
     /// rewrite included, can only take away the proof that a backup is complete.
     ///
-    /// The run's own check of its artifacts also looks them up in the repository. If only that
-    /// fails, the host judges the run partial and the snapshot does not show it. This is
-    /// intended. Mostly the store did not answer, and the snapshot is as good as its counts
-    /// say. If a tree is damaged, `restic check` finds that before maintenance forgets
-    /// anything. A look-up that finds a file absent against the counts means a bug in hodd, and
-    /// does not tell which of the two is wrong. The host also has no way to say it here: the
-    /// snapshot is already stored, an append-only server does not let it be replaced, and a
-    /// second one would leave the first as it is.
+    /// The run's own check of its artifacts also follows the index and the trees to them,
+    /// possibly in the host's cached copies. If only that fails, the host judges the run
+    /// partial and the snapshot does not show it. This is intended. A store that did not
+    /// answer this host leaves the snapshot's condition open. Before maintenance forgets
+    /// anything, `restic check` on the NAS reads every indexed pack without a cache, which
+    /// finds missing and damaged ones. A look-up that finds a file absent against the counts
+    /// means a bug in hodd, and does not tell which of the two is wrong. The host also has no
+    /// way to say it here: the snapshot is already stored, an append-only server does not let
+    /// it be replaced, and a second one would leave the first as it is.
     pub(crate) fn of(s: &SnapshotFile) -> Self {
         let summary = s.summary.as_ref();
         if summary.is_some_and(|sum| {
