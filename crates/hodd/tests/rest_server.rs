@@ -469,7 +469,9 @@ command = ["/bin/sh", "{hook}"]
         let d = dir.path();
         let (_server, restic, config) = hooked_setup(
             d,
-            "restic check > check.txt 2>&1\necho $? > code\n\
+            "restic check > check.txt 2>&1\necho $? > check.code\n\
+             restic forget --keep-last 1 > forget.txt 2>&1\necho $? > forget.code\n\
+             restic prune > prune.txt 2>&1\necho $? > prune.code\n\
              restic --no-lock list locks > ids\n\
              restic --no-lock cat lock \"$(cat ids)\" > lock.json",
         )?;
@@ -479,16 +481,15 @@ command = ["/bin/sh", "{hook}"]
         assert_eq!(status["warnings"], serde_json::json!([]), "{status}");
 
         let run = status["run_id"].as_str().context("run_id")?;
-        let refusal = fs::read_to_string(d.join("check.txt"))?;
-        assert_eq!(
-            fs::read_to_string(d.join("code"))?.trim(),
-            "11",
-            "{refusal}"
-        );
-        assert!(
-            refusal.contains("already locked") && refusal.contains(run),
-            "{refusal}"
-        );
+        for command in ["check", "forget", "prune"] {
+            let refusal = fs::read_to_string(d.join(format!("{command}.txt")))?;
+            let code = fs::read_to_string(d.join(format!("{command}.code")))?;
+            assert_eq!(code.trim(), "11", "{command}: {refusal}");
+            assert!(
+                refusal.contains("already locked") && refusal.contains(run),
+                "{command}: {refusal}"
+            );
+        }
         let lock: Value = serde_json::from_slice(&fs::read(d.join("lock.json"))?)?;
         let holder = lock["username"].as_str().context("username")?;
         assert!(holder.ends_with(run), "{lock}");

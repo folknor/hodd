@@ -19,7 +19,7 @@ Use `brokkr` (not `cargo`) for check/test. Output is never capped or scoped: eve
 
 - `brokkr check` - gremlins + textlint + PowerShell and workflow lint + clippy (including the Windows lint sweeps) + all tests, with the PowerShell mock tests
 - `brokkr check -p <crate>` - scope to one package (e.g. `-p hodd-repo`). You generally do not want to run this; a single `brokkr check` is faster than 2-3 `-p` runs
-- `brokkr check -- --test <file>` - forward args to `cargo test` (args after the second `--` go to the test binary)
+- `brokkr check -- --test <file>` - select an integration test target. The nextest lane refuses trailing libtest arguments.
 - `brokkr test -p <crate> <NAME>` - focused single-test runner. In this workspace it builds the dev profile by default (`brokkr.toml` sets `[test] debug = true`), and it always passes `--include-ignored --nocapture --test-threads=1`. `<NAME>` is a case-sensitive substring filter (matches both unit and integration tests). Streams the test's own stdout/stderr live and prints a `[test] PASS/FAIL` footer with wall time. Defaults to `--all-features`.
   - `-p, --package <PKG>` - cargo package. Required in this workspace - there is no default package.
   - `-N, --repeat <N>` - run the test N times per sweep (flaky-test hunting).

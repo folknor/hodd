@@ -96,13 +96,6 @@ The shared restic lock that a backup holds is only linted there. A Windows run h
 `scripts/windows-e2e.ps1` runs an append-only rest-server but does not look at `locks/`. A check there, and one after a
 console close in `scripts/windows-lifecycle.ps1`, would cover the second point. (swarm work on the repository lock)
 
-## VER-236 - No test shows that stock `forget` and `prune` refuse beside a backup
-
-`README.md` says that restic's `check`, `forget` and `prune` refuse to run beside a backup's lock.
-`restic_reads_the_lock_of_a_backup_and_stays_out` in `crates/hodd/tests/rest_server.rs` runs only `check`; for the
-other two the claim rests on reading restic's source. Running them from the same hook would settle it on Linux.
-(swarm work on the repository lock)
-
 ## VER-216 - Nothing about cloud files has been run on Windows
 
 Unproven: that a downloaded file has no recall attribute as hodd sees it, that a read from the no-follow handle
