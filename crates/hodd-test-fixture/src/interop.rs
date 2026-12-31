@@ -13,7 +13,7 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-/// Release versions shared with `scripts/fetch-interop-bins.sh`.
+/// The pins. The file states its grammar, which a test here enforces for every reader.
 const VERSIONS: &str = include_str!("../../../scripts/interop-versions.env");
 
 /// The pinned version for `key` (`RESTIC_VERSION`, `REST_SERVER_VERSION`).
@@ -25,7 +25,7 @@ pub fn release_version(key: &str) -> io::Result<&'static str> {
     VERSIONS
         .lines()
         .filter_map(|line| line.split_once('='))
-        .find_map(|(name, version)| (name.trim() == key).then_some(version.trim()))
+        .find_map(|(name, version)| (name == key).then_some(version))
         .ok_or_else(|| io::Error::other(format!("interop pins file does not define {key}")))
 }
 
@@ -180,5 +180,46 @@ impl Restic {
                 String::from_utf8_lossy(&output.stderr)
             )))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    #[test]
+    fn pins_keep_to_the_grammar_that_every_reader_takes() {
+        assert!(VERSIONS.ends_with('\n') && !VERSIONS.contains('\r'));
+        let mut pins = BTreeMap::new();
+        for line in VERSIONS.lines().filter(|line| !line.starts_with('#')) {
+            let (name, value) = line.split_once('=').expect(line);
+            assert!(name.starts_with(|c: char| c.is_ascii_uppercase()), "{line}");
+            assert!(
+                name.bytes()
+                    .all(|b| matches!(b, b'A'..=b'Z' | b'0'..=b'9' | b'_')),
+                "{line}"
+            );
+            assert!(!value.is_empty(), "{line}");
+            assert!(
+                value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
+                "{line}"
+            );
+            assert_eq!(pins.insert(name, value), None, "{name} is pinned twice");
+        }
+        for tool in ["RESTIC", "REST_SERVER"] {
+            assert!(pins.contains_key(format!("{tool}_VERSION").as_str()));
+            for platform in ["LINUX", "WINDOWS"] {
+                let digest = pins[format!("{tool}_{platform}_AMD64_SHA256").as_str()];
+                assert!(
+                    digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "{digest}"
+                );
+            }
+        }
+        assert!(pins.contains_key("SQL_SERVER_EXPRESS_CHOCOLATEY_VERSION"));
     }
 }

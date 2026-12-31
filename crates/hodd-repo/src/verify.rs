@@ -50,22 +50,106 @@ use self::{
     storage::{PackWrite, Store},
 };
 
-/// Cases accepted by the verifier.
-pub const CASES: &[&str] = &[
-    "same-input",
-    "chunked-content",
-    "slow-head",
-    "slow-writer",
-    "pack-write-failure",
-    "final-pack-write-failure",
-    "skippable-source-error",
-    "skippable-scan-error",
-    "source-contract-error",
-    "worker-panic",
-    "pack-writer-panic",
-    "dropped-packer",
-    "incremental",
+/// One verification case: the fault to inject, what to back up, and how the repository packs it.
+#[derive(Clone, Copy, Debug)]
+pub struct Case {
+    name: &'static str,
+    fault: Fault,
+    input: Input,
+    pack_kib: u64,
+    /// The compression level, or the repository's default.
+    compression: Option<i32>,
+    extra: Extra,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Input {
+    /// This many small files.
+    Files(usize),
+    /// Files that the chunker splits, beside an empty one.
+    Chunked,
+}
+
+/// What a case checks beyond its backup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Extra {
+    Nothing,
+    /// The same input gives the same tree in a repository with other packing.
+    SecondRepository,
+    /// A second backup reads only the edited files.
+    Incremental,
+    /// Packers dropped before they are finalized, one of them with a failed write.
+    DroppedPacker,
+}
+
+/// The cases of the verifier, in the order it runs them.
+pub static CASES: &[Case] = &[
+    Case {
+        compression: None,
+        extra: Extra::SecondRepository,
+        ..Case::with_fault("same-input", Fault::None)
+    },
+    Case {
+        input: Input::Chunked,
+        pack_kib: 4096,
+        compression: None,
+        ..Case::with_fault("chunked-content", Fault::None)
+    },
+    // `widths()` gives three file readers, so a slow head always has a neighbour.
+    Case::with_fault("slow-head", Fault::SlowHead),
+    Case::with_fault("slow-writer", Fault::SlowWriter),
+    Case::with_fault("pack-write-failure", Fault::PackWrite),
+    Case {
+        input: Input::Files(1),
+        ..Case::with_fault("final-pack-write-failure", Fault::FinalWrite)
+    },
+    Case::with_fault("skippable-source-error", Fault::SkipSource),
+    Case::with_fault("skippable-scan-error", Fault::SkipScan),
+    Case::with_fault("source-contract-error", Fault::SourceContract),
+    Case::with_fault("worker-panic", Fault::FilePanic),
+    Case {
+        input: Input::Files(1),
+        ..Case::with_fault("pack-writer-panic", Fault::WriterPanic)
+    },
+    Case {
+        extra: Extra::DroppedPacker,
+        ..Case::with_fault("dropped-packer", Fault::None)
+    },
+    Case {
+        input: Input::Files(2048),
+        pack_kib: 4096,
+        compression: None,
+        extra: Extra::Incremental,
+        ..Case::with_fault("incremental", Fault::None)
+    },
 ];
+
+impl Case {
+    /// Uncompressed data and small packs, which reliably separate an in-walk write from the
+    /// final flush.
+    const fn with_fault(name: &'static str, fault: Fault) -> Self {
+        Self {
+            name,
+            fault,
+            input: Input::Files(128),
+            pack_kib: 32,
+            compression: Some(0),
+            extra: Extra::Nothing,
+        }
+    }
+
+    /// The name to select the case by.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// The case called `name`.
+    #[must_use]
+    pub fn find(name: &str) -> Option<&'static Self> {
+        CASES.iter().find(|case| case.name == name)
+    }
+}
 
 /// Prefix for files that identify gates active when the case watchdog fires.
 pub const ACTIVE_GATE_PREFIX: &str = ".hodd-verify-active-gate-";
@@ -655,7 +739,7 @@ fn widths() -> Parallelism {
     Parallelism::for_cores(4)
 }
 
-/// Run one named verification case with scratch files under `work`.
+/// Run one verification case with scratch files under `work`.
 ///
 /// Call in a subprocess under a watchdog. Gates wait for pipeline progress and
 /// can stay blocked if the behaviour they exercise regresses.
@@ -667,46 +751,16 @@ fn widths() -> Parallelism {
 /// # Returns
 ///
 /// Observations collected while the case ran.
-pub fn run_case(case: &str, work: &Path) -> Result<CaseResult> {
+pub fn run_case(case: &Case, work: &Path) -> Result<CaseResult> {
     let gate_status = Arc::new(GateStatus::new(work));
     let baseline = threads()?;
-    let fault = match case {
-        "same-input" | "chunked-content" | "incremental" | "dropped-packer" => Fault::None,
-        // `widths()` gives three file readers, so a slow head always has a neighbour.
-        "slow-head" => Fault::SlowHead,
-        "slow-writer" => Fault::SlowWriter,
-        "pack-write-failure" => Fault::PackWrite,
-        "final-pack-write-failure" => Fault::FinalWrite,
-        "skippable-source-error" => Fault::SkipSource,
-        "skippable-scan-error" => Fault::SkipScan,
-        "source-contract-error" => Fault::SourceContract,
-        "worker-panic" => Fault::FilePanic,
-        "pack-writer-panic" => Fault::WriterPanic,
-        _ => anyhow::bail!("unknown case {case}"),
+    let fault = case.fault;
+    let fixture = match case.input {
+        Input::Files(count) => Fixture::prepare(work, count)?,
+        Input::Chunked => Fixture::prepare_chunked(work)?,
     };
-    let count = if matches!(case, "final-pack-write-failure" | "pack-writer-panic") {
-        1
-    } else if case == "incremental" {
-        2048
-    } else {
-        128
-    };
-    let fixture = if case == "chunked-content" {
-        Fixture::prepare_chunked(work)?
-    } else {
-        Fixture::prepare(work, count)?
-    };
-    let pack_kib = if matches!(case, "chunked-content" | "incremental") {
-        4096
-    } else {
-        32
-    };
-    // The fault cases use uncompressed data so the small pack sizes reliably
-    // separate an in-walk write from the final flush.
-    let compression =
-        (!matches!(case, "same-input" | "chunked-content" | "incremental")).then_some(0);
-    let harness = Harness::new(&work.join("repo"), pack_kib, compression)?;
-    if case == "dropped-packer" {
+    let harness = Harness::new(&work.join("repo"), case.pack_kib, case.compression)?;
+    if case.extra == Extra::DroppedPacker {
         let files = fixture.first_payloads(16)?;
         harness.drop_packer(&files[..1], false, Arc::clone(&gate_status))?;
         check_threads(&baseline)?;
@@ -729,7 +783,7 @@ pub fn run_case(case: &str, work: &Path) -> Result<CaseResult> {
             if fault == Fault::SlowWriter {
                 harness.check_packs(&source.probe, before, fault)?;
             }
-            check_success(case, fault, &source, &fixture, &harness, &snapshot, work)?;
+            check_success(case, &source, &fixture, &harness, &snapshot, work)?;
         }
     }
     check_threads(&baseline)?;
@@ -818,14 +872,14 @@ fn check_failure(fault: Fault, source: &Source, failure: &ArchiveFailure) -> Res
 }
 
 fn check_success(
-    case: &str,
-    fault: Fault,
+    case: &Case,
     source: &Source,
     fixture: &Fixture,
     harness: &Harness,
     snapshot: &SnapshotFile,
     work: &Path,
 ) -> Result<()> {
+    let fault = case.fault;
     ensure!(
         matches!(
             fault,
@@ -852,21 +906,23 @@ fn check_success(
             .probe
             .update(|state| fixture.check_order(&state.handoffs))?;
     }
-    if case == "same-input" {
-        let second = Harness::new(&work.join("second-repo"), 128, Some(0))?;
-        let repeat = back_up_clean(fixture, &second, &BTreeSet::new())?;
-        let repeat_summary = repeat.summary.as_ref().context("repeat summary missing")?;
-        ensure!(
-            summary.data_added_files_packed < repeat_summary.data_added_files_packed,
-            "compressed run did not store fewer packed file bytes"
-        );
-        ensure!(
-            repeat.tree == snapshot.tree,
-            "same fixture produced a different root"
-        );
-    }
-    if case == "incremental" {
-        fixture.check_incremental(harness, snapshot, work)?;
+    match case.extra {
+        Extra::SecondRepository => {
+            let second = Harness::new(&work.join("second-repo"), 128, Some(0))?;
+            let repeat = back_up_clean(fixture, &second, &BTreeSet::new())?;
+            let repeat_summary = repeat.summary.as_ref().context("repeat summary missing")?;
+            ensure!(
+                summary.data_added_files_packed < repeat_summary.data_added_files_packed,
+                "compressed run did not store fewer packed file bytes"
+            );
+            ensure!(
+                repeat.tree == snapshot.tree,
+                "same fixture produced a different root"
+            );
+        }
+        Extra::Incremental => fixture.check_incremental(harness, snapshot, work)?,
+        // The dropped packers are checked before the backup.
+        Extra::Nothing | Extra::DroppedPacker => {}
     }
     if skipped {
         let (_, locations) = storage::read_index(&harness.backend)?;
@@ -910,5 +966,19 @@ fn check_threads(baseline: &BTreeSet<std::ffi::OsString>) -> Result<()> {
             current.difference(baseline)
         );
         thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_case_is_found_by_its_name() {
+        for case in CASES {
+            let found = Case::find(case.name()).map(std::ptr::from_ref);
+            assert_eq!(found, Some(std::ptr::from_ref(case)), "{}", case.name());
+        }
+        assert!(Case::find("no-such-case").is_none());
     }
 }

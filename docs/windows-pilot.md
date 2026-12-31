@@ -177,7 +177,7 @@ The second restores only the probe into a fresh destination and checks
 file contents, owner, group and DACL against the still unchanged source.
 
 ```powershell
-. (Join-Path $bin 'ps\smoke-compare.ps1')
+Import-Module (Join-Path $bin 'ps\HoddSmoke.psm1') -Force
 
 function Invoke-PilotBackup {
     & $h backup --config $c | Out-Host

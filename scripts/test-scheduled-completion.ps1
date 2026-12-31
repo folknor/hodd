@@ -1,49 +1,35 @@
 #Requires -Version 7.2
 $ErrorActionPreference = 'Stop'
 
-# The named functions of one production script, without running its Windows-only setup. Each
-# waiter is loaded in its own scope, so neither script can stand in for the other.
+# The production functions that wait for a task, without the Windows-only setup of their scripts.
+# Wait-HoddTask itself is the real one, from the module.
 $repo = Split-Path -Parent $PSScriptRoot
-function Get-ProductionFunction([string]$Source, [string[]]$Names) {
-    $tokens = $null
-    $errors = $null
-    $ast = [System.Management.Automation.Language.Parser]::ParseFile(
-        (Join-Path $repo $Source), [ref]$tokens, [ref]$errors)
-    if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
-    $texts = foreach ($name in $Names) {
-        $found = @($ast.FindAll({
-            param($node)
-            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
-        }, $false))
-        if ($found.Count -ne 1) { throw "Expected one function $name in $Source, found $($found.Count)" }
-        $found[0].Extent.Text
-    }
-    [scriptblock]::Create($texts -join "`n")
-}
+Import-Module (Join-Path $PSScriptRoot 'HoddTest.psm1') -Force
+Import-Module (Join-Path $repo 'ps/HoddSmoke.psm1') -Force
 
-$taskName = 'mock task'
-$taskPath = '\mock\'
-$taskRunning = 0x41301
-$taskHasNotRun = 0x41303
+# What Task Scheduler reports for a task that is running and for one that has not run yet.
+$running = 267009
+$notRun = 267011
 $timestamp = Get-Date
 $script:poll = 0
 $script:mode = 'Demand'
-function Get-ScheduledTaskInfo {
+# Global, so that the module finds these before the real commands.
+function global:Get-ScheduledTaskInfo {
     $result = if ($script:mode -eq 'Demand') {
-        @(0, 0, $taskRunning, 1)[$script:poll]
+        @(0, 0, $running, 1)[$script:poll]
     } else {
-        @($taskHasNotRun, 0, $taskRunning, 0)[$script:poll]
+        @($notRun, 0, $running, 0)[$script:poll]
     }
     [pscustomobject]@{ LastRunTime = $timestamp; LastTaskResult = $result }
 }
-function Get-ScheduledTask { [pscustomobject]@{ State = 'Ready' } }
+function global:Get-ScheduledTask { [pscustomobject]@{ State = 'Ready' } }
 function Read-Status {
     if ($script:poll -eq 0) {
         return [pscustomobject]@{ run_id = 'prior-run'; exit_code = 0 }
     }
     [pscustomobject]@{ run_id = 'fresh-run'; exit_code = 1 }
 }
-function Start-Sleep {
+function global:Start-Sleep {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '',
         Justification = 'Each poll of a waiter advances the mocked task')]
     param()
@@ -66,12 +52,10 @@ function Start-ScheduledTask {}
 function Unregister-ScheduledTask {}
 
 $previousRunId = (Read-Status).run_id
-$info = & {
-    . (Get-ProductionFunction 'scripts/windows-e2e.ps1' 'Wait-ScheduledTaskRun', 'Test-ScheduledRunStatus')
-    Wait-ScheduledTaskRun -Deadline ((Get-Date).AddMinutes(1)) -NewRun {
-        param($taskInfo)
-        Test-ScheduledRunStatus $taskInfo $previousRunId
-    }
+. (Get-ProductionFunction (Join-Path $repo 'scripts/windows-e2e.ps1') 'Test-ScheduledRunStatus')
+$info = Wait-HoddTask 'mock task' '\mock\' (New-TimeSpan -Minutes 1) {
+    param($taskInfo)
+    Test-ScheduledRunStatus $taskInfo $previousRunId
 }
 if ($script:poll -ne 3 -or $info.LastTaskResult -ne 1) {
     throw 'Demand start accepted stale status, an old result, or a running task'
@@ -85,10 +69,9 @@ try {
     $Exe = 'mock-hodd'
     $Config = 'mock-config'
     $systemCheckScript = Join-Path $repo 'ps/smoke-system-check.ps1'
-    & {
-        . (Get-ProductionFunction 'ps/server-smoke.ps1' 'Invoke-SystemCheck')
-        Invoke-SystemCheck
-    }
+    $taskName = 'mock task'
+    . (Get-ProductionFunction (Join-Path $repo 'ps/server-smoke.ps1') 'Invoke-SystemCheck')
+    Invoke-SystemCheck
     if ($script:poll -ne 3) { throw 'SYSTEM check accepted a partial result or a running task' }
     $worker = Join-Path $work 'check-system.ps1'
     if ((Get-FileHash -LiteralPath $worker).Hash -ne (Get-FileHash -LiteralPath $systemCheckScript).Hash) {

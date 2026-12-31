@@ -3,6 +3,7 @@ use std::{
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
+    str::FromStr,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
@@ -38,31 +39,59 @@ const INJECTED_FAILURE: &str = "benchmark pack write interruption";
 const GATE_TIMEOUT: Duration = Duration::from_secs(10);
 const LEAVES_PER_GROUP: usize = 16;
 
+/// The most cycles a run may ask for.
+pub const MAX_CYCLES: usize = 64;
+
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Fixture {
+    /// The name of the workload, only reported.
     recipe: String,
+    /// Whether each file is in a directory of its own, for repeated tree pack writes.
+    nested: bool,
     sizes: Vec<usize>,
     cycles: usize,
     gate_ms: u64,
 }
 
+/// What the synthetic source and sink do to the pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Scenario {
+pub enum Scenario {
+    /// Nothing is delayed.
     Steady,
+    /// The first file is late.
     SlowHead,
+    /// Each data pack write is late.
     SlowSink,
+    /// The first data pack write fails while the writer queue is full.
     Cancel,
 }
 
 impl Scenario {
-    fn parse(value: &str) -> Result<Self> {
-        Ok(match value {
-            "steady" => Self::Steady,
-            "slow-head" => Self::SlowHead,
-            "slow-sink" => Self::SlowSink,
-            "cancel" => Self::Cancel,
-            _ => anyhow::bail!("unknown scenario {value}"),
-        })
+    /// Every scenario.
+    pub const ALL: [Self; 4] = [Self::Steady, Self::SlowHead, Self::SlowSink, Self::Cancel];
+
+    /// The name on the command line and in the report.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Steady => "steady",
+            Self::SlowHead => "slow-head",
+            Self::SlowSink => "slow-sink",
+            Self::Cancel => "cancel",
+        }
+    }
+}
+
+impl FromStr for Scenario {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        let names = Self::ALL.map(Self::name).join(", ");
+        Self::ALL
+            .into_iter()
+            .find(|scenario| scenario.name() == value)
+            .with_context(|| format!("unknown scenario {value}, expected one of {names}"))
     }
 }
 
@@ -385,8 +414,8 @@ fn repository_config(nested: bool) -> Result<RepoConfig> {
 
 fn validate_fixture(fixture: &Fixture, cycles: usize) -> Result<()> {
     ensure!(
-        (1..=64).contains(&cycles),
-        "cycles must be between 1 and 64"
+        (1..=MAX_CYCLES).contains(&cycles),
+        "cycles must be between 1 and {MAX_CYCLES}"
     );
     ensure!(
         !fixture.sizes.is_empty()
@@ -410,13 +439,8 @@ fn validate_fixture(fixture: &Fixture, cycles: usize) -> Result<()> {
 ///
 /// Returns an error if setup fails, the requested cancellation gate is never reached,
 /// or an ordinary workload cannot complete.
-pub fn run_pipeline(path: &Path, scenario: &str, cycle_limit: usize) -> Result<Value> {
+pub fn run_pipeline(path: &Path, scenario: Scenario, cycle_limit: usize) -> Result<Value> {
     let fixture: Fixture = serde_json::from_slice(&fs::read(path)?)?;
-    let nested = match fixture.recipe.as_str() {
-        "pipeline-v1" => false,
-        "nested-v1" => true,
-        _ => anyhow::bail!("unknown pipeline fixture"),
-    };
     let cycles = if cycle_limit == 0 {
         fixture.cycles
     } else {
@@ -424,14 +448,13 @@ pub fn run_pipeline(path: &Path, scenario: &str, cycle_limit: usize) -> Result<V
     };
     validate_fixture(&fixture, cycles)?;
 
-    let mode = Scenario::parse(scenario)?;
     let delay = Duration::from_millis(fixture.gate_ms);
     let source = Source {
         files: cycles * fixture.sizes.len(),
-        nested,
+        nested: fixture.nested,
         backing: prepare_template(&fixture.sizes)?,
         sizes: fixture.sizes,
-        head_delay: if mode == Scenario::SlowHead {
+        head_delay: if scenario == Scenario::SlowHead {
             delay
         } else {
             Duration::ZERO
@@ -439,8 +462,8 @@ pub fn run_pipeline(path: &Path, scenario: &str, cycle_limit: usize) -> Result<V
     };
     let edges = Edges::default();
     let observer = Arc::new(Observed::new(edges.clone()));
-    let sink = Arc::new(Sink::new(edges.clone(), mode, delay));
-    let config = repository_config(nested)?;
+    let sink = Arc::new(Sink::new(edges.clone(), scenario, delay));
+    let config = repository_config(fixture.nested)?;
     let backend = DecryptBackend::new(sink.clone(), Key::new()?, &config, Arc::new(|_| {}));
     let index = GlobalIndex::new_from_index(IndexCollector::new().into_index());
     let mut parent = Parent::new(&backend, &index, None);
@@ -459,7 +482,7 @@ pub fn run_pipeline(path: &Path, scenario: &str, cycle_limit: usize) -> Result<V
         workers,
     )?;
     let (outcome, end) = archive_clean(archive, &source)?;
-    if mode == Scenario::Cancel {
+    if scenario == Scenario::Cancel {
         ensure!(
             sink.cancel_gate_reached.load(Relaxed),
             "archive did not reach the requested cancellation gate"
@@ -473,7 +496,7 @@ pub fn run_pipeline(path: &Path, scenario: &str, cycle_limit: usize) -> Result<V
     }
     let planned_bytes = cycles * source.sizes.iter().sum::<usize>();
     let source_work = observer.source.report();
-    if mode != Scenario::Cancel {
+    if scenario != Scenario::Cancel {
         ensure!(
             source_work["file_opens"].as_u64() == Some(source.files as u64),
             "pipeline source work file count did not match plan"
@@ -485,7 +508,8 @@ pub fn run_pipeline(path: &Path, scenario: &str, cycle_limit: usize) -> Result<V
     }
     Ok(json!({
         "recipe": fixture.recipe,
-        "scenario": scenario,
+        "nested": fixture.nested,
+        "scenario": scenario.name(),
         "cycles": cycles,
         "gate_ms": fixture.gate_ms,
         "planned_files": source.files,
@@ -507,4 +531,21 @@ pub fn run_pipeline(path: &Path, scenario: &str, cycle_limit: usize) -> Result<V
         },
         "edges": edges.report(start, end),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shipped_fixtures_are_valid_and_differ_in_nesting() -> Result<()> {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../benches/fixtures");
+        for (name, nested) in [("pipeline-v1", false), ("nested-v1", true)] {
+            let bytes = fs::read(fixtures.join(name).with_extension("json"))?;
+            let fixture: Fixture = serde_json::from_slice(&bytes)?;
+            validate_fixture(&fixture, fixture.cycles)?;
+            assert_eq!((fixture.recipe.as_str(), fixture.nested), (name, nested));
+        }
+        Ok(())
+    }
 }

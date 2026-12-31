@@ -360,6 +360,8 @@ dependencies = [
  "anyhow",
  "clap",
  "hodd-repo",
+ "serde_json",
+ "toml",
 ]
 
 [[package]]

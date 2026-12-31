@@ -64,6 +64,7 @@ case "${1-}" in
         require_tool "$pwsh_dir/pwsh"
         require_tool "$analyzer_dir/PSScriptAnalyzer.psd1"
         run_script scripts/test-lint-powershell.ps1 'PASS PowerShell lint' -AnalyzerDirectory "$analyzer_dir"
+        run_script scripts/test-windows-scripts.ps1 'PASS shared code of the Windows scripts'
         run_script scripts/test-image.ps1 'Image backend tests passed'
         run_script scripts/test-scheduled-completion.ps1 \
             'PASS scheduled task completion with unchanged LastRunTime'

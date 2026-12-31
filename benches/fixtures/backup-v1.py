@@ -39,6 +39,7 @@ def source_path(work, number, recipe):
 
 
 def clone_repository(fixture_path, repo):
+    """Write the empty repository of the fixture, in restic's directory layout. Returns its password."""
     fixture = load(fixture_path)
     for directory in ("data", "index", "keys", "snapshots"):
         (repo / directory).mkdir(parents=True)
@@ -47,6 +48,7 @@ def clone_repository(fixture_path, repo):
     (repo / "config").write_bytes(base64.b64decode(fixture["config"], validate=True))
     key_id = bytes.fromhex(fixture["key_id"]).hex()
     (repo / "keys" / key_id).write_bytes(base64.b64decode(fixture["key"], validate=True))
+    return fixture["password"]
 
 
 def prepare(recipe_path, work, config, files, mib, repository_path, max_runtime_seconds):
@@ -93,9 +95,10 @@ def prepare(recipe_path, work, config, files, mib, repository_path, max_runtime_
         "planned_edit_files": (max(1, count * recipe["edit_files"] // recipe["files"])
                                if recipe["edit_files"] else 0),
     })
-    if repository_path is not None:
-        clone_repository(repository_path, work / "repo")
-    (work / "password").write_text("disposable benchmark password\n", encoding="utf-8")
+    if repository_path is None:
+        return
+    password = clone_repository(repository_path, work / "repo")
+    (work / "password").write_text(password + "\n", encoding="utf-8")
     # JSON's basic quoted strings are also TOML basic strings for these paths.
     def quote(path):
         return json.dumps(str(path), ensure_ascii=False).replace("\x7f", r"\u007f")

@@ -10,5 +10,9 @@ anyhow.workspace = true
 clap.workspace = true
 hodd-repo = { workspace = true, features = ["bench-harness"] }
 
+[dev-dependencies]
+serde_json.workspace = true
+toml.workspace = true
+
 [lints]
 workspace = true

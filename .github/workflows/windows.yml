@@ -83,6 +83,9 @@ jobs:
           fsutil 8dot3name query $drive
           cargo test --locked --workspace --all-features --test walk_windows -- --ignored --skip shadow_walk_crosses_two_volume_mounts 2>&1 |
             Tee-Object windows-logs/walk-ignored.txt
+      - name: Shared code of the Windows scripts
+        if: ${{ !cancelled() }}
+        run: ./scripts/test-windows-scripts.ps1
       - name: Scheduled task completion with unchanged LastRunTime
         if: ${{ !cancelled() }}
         run: ./scripts/test-scheduled-completion.ps1

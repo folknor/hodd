@@ -12,10 +12,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 1
 $PSNativeCommandUseErrorActionPreference = $false
-$script:failed = $false
+Import-Module (Join-Path $PSScriptRoot 'HoddTest.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot '../ps/HoddSmoke.psm1') -Force
 $script:consoleEvent = 0
-. (Join-Path $PSScriptRoot 'hodd-facts.ps1')
 $fixture = Join-Path $Root 'lifecycle'
 $repo = Join-Path $fixture 'repo'
 $data = Join-Path $fixture 'data'
@@ -71,27 +72,28 @@ function Assert-Reaped([int[]]$Ids) {
     }
 }
 
+# Runs a case with a directory, config path and log directory of its own. The body is dot-sourced,
+# so that the process ids and facts it sets are in the scope that cleans up after it, and the
+# functions here that it calls see them too. A failed cleanup fails the case.
 function Invoke-LifecycleCase([string]$Name, [scriptblock]$Body) {
-    $dir = (New-Item -ItemType Directory (Join-Path $fixture $Name)).FullName
-    $cfg = Join-Path $dir 'hodd.toml'
-    $caseLogs = (New-Item -ItemType Directory (Join-Path $Logs $Name)).FullName
-    $supervisor = $null
-    $observed = @()
-    $facts = $null
-    try {
-        . $Body
-        Write-Host "PASS $Name"
-    } catch {
-        $script:failed = $true
-        Write-Host "FAIL $Name - $($_ | Out-String)"
-    } finally {
-        if ($supervisor -and -not $supervisor.HasExited) { $supervisor.Kill(); $null = $supervisor.WaitForExit(5000) }
-        foreach ($id in $observed) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
-        if ($supervisor) { $supervisor.Dispose() }
-        Remove-Item Env:HODD_FAKE_WORKER_HANG, Env:HODD_FAKE_WORKER_MARKER -ErrorAction SilentlyContinue
-        if ($facts) {
-            foreach ($item in $facts.state.status_file, $facts.state.runs) {
-                if (Test-Path -LiteralPath $item) { Copy-Item -LiteralPath $item -Destination $caseLogs -Recurse }
+    Invoke-TestCase $Name {
+        $dir = (New-Item -ItemType Directory (Join-Path $fixture $Name)).FullName
+        $cfg = Join-Path $dir 'hodd.toml'
+        $caseLogs = (New-Item -ItemType Directory (Join-Path $Logs $Name)).FullName
+        $supervisor = $null
+        $observed = @()
+        $facts = $null
+        try {
+            . $Body
+        } finally {
+            if ($supervisor -and -not $supervisor.HasExited) { $supervisor.Kill(); $null = $supervisor.WaitForExit(5000) }
+            foreach ($id in $observed) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+            if ($supervisor) { $supervisor.Dispose() }
+            Remove-Item Env:HODD_FAKE_WORKER_HANG, Env:HODD_FAKE_WORKER_MARKER -ErrorAction SilentlyContinue
+            if ($facts) {
+                foreach ($item in $facts.state.status_file, $facts.state.runs) {
+                    if (Test-Path -LiteralPath $item) { Copy-Item -LiteralPath $item -Destination $caseLogs -Recurse }
+                }
             }
         }
     }
@@ -100,21 +102,10 @@ function Invoke-LifecycleCase([string]$Name, [scriptblock]$Body) {
 # Writes a case config and returns hodd's facts for it: the case's state paths come from
 # there, never from a file name spelled here.
 function Write-FixtureConfig([string]$File, [string]$Runtime, [string]$Extra = '', [string]$Url = $repo) {
-    @"
-version = 1
-[repository]
-url = '$Url'
-password-file = '$(Join-Path $fixture 'password')'
-password-format = "plain"
-[backup]
-paths = ['$data']
-vss = "off"
-max-runtime = "$Runtime"
-cleanup-budget = "2s"
-$Extra
-"@ | Set-Content -LiteralPath $File
+    Write-HoddTestConfig -Path $File -Repository $Url -PasswordFile (Join-Path $fixture 'password') `
+        -PasswordFormat 'plain' -Roots $data -Vss 'off' -MaxRuntime $Runtime -CleanupBudget '2s' -Extra $Extra
     $result = Get-HoddConfigFacts $Exe $File
-    Assert-HoddRoots $result @($data)
+    Assert-HoddConfigFacts $result $data
     $result
 }
 
@@ -134,9 +125,9 @@ function Assert-Exit([string]$Name) {
     $expected = Get-ExitCode $facts $Name
     if (-not $supervisor.WaitForExit(25000)) { throw 'Supervisor did not exit within 25 seconds' }
     if ($supervisor.ExitCode -ne $expected) { throw "Expected exit $Name ($expected), got $($supervisor.ExitCode)" }
-    $st = Get-Content -LiteralPath $facts.state.status_file -Raw | ConvertFrom-Json
-    if ($st.exit_code -ne $expected -or $st.commit -ne 'not' -or $st.cleanup -ne 'ok') {
-        throw "Unexpected status - $($st | ConvertTo-Json -Depth 10 -Compress)"
+    $status = Read-HoddStatus $facts
+    if ($status.exit_code -ne $expected -or $status.commit -ne 'not' -or $status.cleanup -ne 'ok') {
+        throw "Unexpected status - $($status | ConvertTo-Json -Depth 10 -Compress)"
     }
 }
 
@@ -164,7 +155,7 @@ foreach ($access in 'Read', 'ReadWrite') {
             }
             $supervisor = Start-Supervisor $Exe
             if (-not $supervisor.WaitForExit(25000)) { throw 'Live backup timed out' }
-            $status = Get-Content -LiteralPath $facts.state.status_file -Raw | ConvertFrom-Json
+            $status = Read-HoddStatus $facts
             $summary = $status.summary
             if ($status.vss -ne 'off' -or $status.parent_id -or $status.warnings -match 'SeBackupPrivilege' -or
                 $held.Length -eq 0) { throw 'Expected a nonempty live fixture without parent reuse' }
@@ -229,7 +220,7 @@ Invoke-LifecycleCase 'repository-interrupt' {
         $null = Wait-Ready $supervisor { $client.Available -gt 0 }
         Send-ConsoleEvent 'console-interrupt'
         Assert-Exit 'interrupted'
-        $status = Get-Content -LiteralPath $facts.state.status_file -Raw | ConvertFrom-Json
+        $status = Read-HoddStatus $facts
         if (-not ($status.warnings -match 'the repository probe: still running')) {
             throw "Expected the probe to be given up - $($status | ConvertTo-Json -Depth 10 -Compress)"
         }
@@ -271,6 +262,7 @@ timeout = "$timeout"
         if ($mode -eq 'argv') {
             Assert-Exit 'ok'
             $stderr = Get-Content -LiteralPath (Join-Path $caseLogs 'stderr.txt') -Raw
+            # The e2e test of the hodd crate looks for the start of this line on Linux.
             if ($stderr -notmatch 'worker: running job for run') { throw 'Worker stderr did not reach the supervisor log' }
             $json = Get-ChildItem -LiteralPath $facts.state.runs -Recurse -Filter probe.json |
                 Select-Object -First 1
@@ -321,7 +313,7 @@ timeout = "$timeout"
             'interrupt' {
                 Send-ConsoleEvent 'console-interrupt'
                 Assert-Exit 'interrupted'
-                $status = Get-Content -LiteralPath $facts.state.status_file -Raw | ConvertFrom-Json
+                $status = Read-HoddStatus $facts
                 if ($status.hooks.Count -ne 1 -or $status.hooks[0].ok -ne $false -or
                     $status.hooks[0].error -ne 'interrupted') {
                     throw 'Expected hodd to stop the before-snapshot hook on Ctrl-C'
@@ -348,7 +340,7 @@ timeout = "15s"
 "@
     $supervisor = Start-Supervisor $Exe
     Assert-Exit 'ok'
-    $status = Get-Content -LiteralPath $facts.state.status_file -Raw | ConvertFrom-Json
+    $status = Read-HoddStatus $facts
     $log = Get-Content -LiteralPath (Join-Path $facts.state.runs "$($status.run_id)/cmd-probe.log")
     foreach ($sentinel in 'cmd stdout sentinel', 'cmd stderr sentinel') {
         if ($sentinel -cnotin $log) { throw "Missing $sentinel" }
@@ -425,7 +417,7 @@ timeout = "20s"
 
         # Windows can terminate the supervisor as its close handler returns.
         # The published status is the outcome contract for a console close.
-        $status = Get-Content -LiteralPath $facts.state.status_file -Raw | ConvertFrom-Json
+        $status = Read-HoddStatus $facts
         $cleanup = @($status.hooks | Where-Object name -CEQ 'cleanup')
         $expectedCleanup = if ($close) { 'warnings' } else { 'ok' }
         if ($status.run_id -ne $ready.Directory.Name -or $status.commit -ne 'not' -or
@@ -452,5 +444,5 @@ timeout = "20s"
         Assert-Reaped $observed
     }
 }
-if ($script:failed) { exit 1 }
+if (Get-TestFailureCount) { exit 1 }
 exit 0

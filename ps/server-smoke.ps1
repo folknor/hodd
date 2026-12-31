@@ -28,7 +28,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
-. (Join-Path $PSScriptRoot 'smoke-compare.ps1')
+# A renamed variable has to fail here. Version 3 would also refuse to read an absent property.
+Set-StrictMode -Version 1
+Import-Module (Join-Path $PSScriptRoot 'HoddSmoke.psm1') -Force
 $systemCheckScript = Join-Path $PSScriptRoot 'smoke-system-check.ps1'
 
 # A URL is an argument of every process it is passed to, and the transcript records it.
@@ -68,11 +70,12 @@ foreach ($id in 'S-1-5-18', 'S-1-5-32-544') {
 $logs = (New-Item -ItemType Directory (Join-Path $work 'logs')).FullName
 $zip = Join-Path $work 'hodd-smoke.zip'
 $taskName = "hodd smoke $([guid]::NewGuid())"
-$taskRunning = 0x41301
-$taskHasNotRun = 0x41303
 $script:failed = $false
 $script:facts = $null
 $script:smallSnapshot = $null
+# Checked by the diagnostics at the end, also when the setup did not get to them.
+$exeItem = $null
+$configItem = $null
 Start-Transcript -Path (Join-Path $logs 'smoke.txt') | Out-Null
 
 function Invoke-SmokeHodd([string]$Name, [string]$Configuration, [string[]]$Extra = @()) {
@@ -80,18 +83,10 @@ function Invoke-SmokeHodd([string]$Name, [string]$Configuration, [string[]]$Extr
     if ($LASTEXITCODE -ne 0) { throw "hodd $Name exited $LASTEXITCODE" }
 }
 
-# hodd's own account of a config: effective values and the state layout. Read by field;
-# never restate a state file name or parse the TOML here.
-function Get-ConfigFacts([string]$Configuration) {
-    $text = & $Exe check-config --config $Configuration --json
-    if ($LASTEXITCODE -ne 0) { throw "hodd check-config --json exited $LASTEXITCODE" }
-    ($text -join "`n") | ConvertFrom-Json
-}
-
 function Save-ConfigReport {
     & $Exe check-config --config $Config 2>&1 | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "hodd check-config exited $LASTEXITCODE" }
-    $script:facts = Get-ConfigFacts $Config
+    $script:facts = Get-HoddConfigFacts $Exe $Config
 }
 
 function Invoke-SystemCheck {
@@ -111,32 +106,23 @@ function Invoke-SystemCheck {
     try {
         $previousResult = (Get-ScheduledTaskInfo -TaskName $taskName).LastTaskResult
         Start-ScheduledTask -TaskName $taskName
-        $timer = [Diagnostics.Stopwatch]::StartNew()
-        do {
-            $info = Get-ScheduledTaskInfo -TaskName $taskName
-            $task = Get-ScheduledTask -TaskName $taskName
-            # Ready can be visible while LastTaskResult still says running or not yet run.
-            if ($task.State -eq 'Ready' -and
-                $info.LastTaskResult -notin $taskRunning, $taskHasNotRun) {
-                # A demand start can finish without advancing LastRunTime. The worker
-                # publishes its exit code after writing all output under this run's directory.
-                if (Test-Path -LiteralPath $resultPath -PathType Leaf) {
-                    $code = Get-Content -LiteralPath $resultPath -Raw
-                    if ($code -and [int]$code -eq $info.LastTaskResult) {
-                        $output = @(Get-Content -LiteralPath $outputPath)
-                        $output | Out-Host
-                        if ($info.LastTaskResult -ne 0 -or $output[0] -ne 'S-1-5-18') {
-                            throw "SYSTEM check failed, task result $($info.LastTaskResult)"
-                        }
-                        return
-                    }
-                } elseif ($info.LastTaskResult -ne 0 -and $info.LastTaskResult -ne $previousResult) {
-                    throw "SYSTEM check exited before publishing its result, task result $($info.LastTaskResult)"
-                }
+        $info = Wait-HoddTask $taskName '\' (New-TimeSpan -Seconds 135) {
+            param($info)
+            # The worker publishes its exit code after writing all output under this run's directory.
+            if (Test-Path -LiteralPath $resultPath -PathType Leaf) {
+                $code = Get-Content -LiteralPath $resultPath -Raw
+                return [bool]$code -and [int]$code -eq $info.LastTaskResult
             }
-            Start-Sleep -Seconds 1
-        } while ($timer.Elapsed.TotalSeconds -lt 135)
-        throw "SYSTEM check timed out (state $($task.State), last result $($info.LastTaskResult))"
+            if ($info.LastTaskResult -ne 0 -and $info.LastTaskResult -ne $previousResult) {
+                throw "SYSTEM check exited before publishing its result, task result $($info.LastTaskResult)"
+            }
+            $false
+        }
+        $output = @(Get-Content -LiteralPath $outputPath)
+        $output | Out-Host
+        if ($info.LastTaskResult -ne 0 -or $output[0] -ne 'S-1-5-18') {
+            throw "SYSTEM check failed, task result $($info.LastTaskResult)"
+        }
     } finally {
         if ((Get-ScheduledTask -TaskName $taskName).State -in 'Running', 'Queued') {
             Stop-ScheduledTask -TaskName $taskName
@@ -275,7 +261,7 @@ function New-BackupConfig([string]$Step) {
 function Invoke-TestBackup([string]$Step) {
     Assert-TestRepository
     $cfg = New-BackupConfig $Step
-    $derived = Get-ConfigFacts $cfg
+    $derived = Get-HoddConfigFacts $Exe $cfg
     if ($Step -eq 'SmallBackup' -and
         (@($derived.roots).Count -ne 1 -or $derived.roots[0] -ne (Get-FixturePath))) {
         throw 'SmallBackup must have only the fixture as its root'
@@ -310,12 +296,12 @@ function Restore-TestFolder {
         throw 'Run SmallBackup in this invocation or supply both -Snapshot and -TestFolder'
     }
     $folder = Get-FixturePath
-    $resticPath = '/' + $folder.Substring(0, 1) + $folder.Substring(2).Replace('\', '/')
+    $resticPath = ConvertTo-ResticPath $folder
     $target = Join-Path $work 'restore'
     $aclProbe = if (-not $TestFolder) { $folder }
     New-SmokeRestoreTarget $target $aclProbe
     Invoke-TestRestic @('restore', $id, '--target', $target, '--include', $resticPath)
-    $restored = Join-Path $target ($folder.Substring(0, 1) + $folder.Substring(2))
+    $restored = Get-ResticRestorePath $target $folder
     Compare-SmokeTree -Source $folder -Restored $restored -Contents -Acl
 }
 
@@ -337,6 +323,8 @@ try {
     }
     $Exe = $exeItem.FullName
     $Config = $configItem.FullName
+    # Not the case runner of the test scripts: on a server, the first failure stops the later steps,
+    # which can be more invasive, unless the operator asks to go on.
     foreach ($step in $selected) {
         try {
             switch ($step) {

@@ -1,22 +1,12 @@
 #Requires -Version 7.2
 $ErrorActionPreference = 'Stop'
 
-# Load the production functions without starting the elevated smoke script or its transcript.
+# The production functions, without starting the elevated smoke script or its transcript.
 $repo = Split-Path -Parent $PSScriptRoot
-$tokens = $null
-$errors = $null
-$ast = [System.Management.Automation.Language.Parser]::ParseFile(
-    (Join-Path $repo 'ps/server-smoke.ps1'), [ref]$tokens, [ref]$errors)
-if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
-foreach ($name in 'Assert-TestLogin', 'Read-TestHttpPassword', 'Invoke-TestRestic', 'Resolve-SmokePath',
-    'Assert-SmokePasswordOutsideFixture', 'Get-FixturePath', 'New-BackupConfig') {
-    $function = $ast.Find({
-        param($node)
-        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
-    }, $false)
-    if (-not $function) { throw "Missing function $name" }
-    . ([scriptblock]::Create($function.Extent.Text))
-}
+Import-Module (Join-Path $PSScriptRoot 'HoddTest.psm1') -Force
+. (Get-ProductionFunction (Join-Path $repo 'ps/server-smoke.ps1') 'Assert-TestLogin', 'Read-TestHttpPassword',
+    'Invoke-TestRestic', 'Resolve-SmokePath', 'Assert-SmokePasswordOutsideFixture', 'Get-FixturePath',
+    'New-BackupConfig')
 
 function Assert-Throws([scriptblock]$Action, [string]$Message) {
     try { & $Action | Out-Null } catch {

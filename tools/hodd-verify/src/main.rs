@@ -2,6 +2,7 @@
 
 use std::{
     env,
+    ffi::OsStr,
     io::{self, Write},
     path::Path,
     process::{Command, ExitCode},
@@ -10,7 +11,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use hodd_repo::verify::{ACTIVE_GATE_PREFIX, CASES, run_case};
+use hodd_repo::verify::{ACTIVE_GATE_PREFIX, CASES, Case, run_case};
 use hodd_test_fixture::TestDir;
 
 fn supervise(case: &str) -> Result<()> {
@@ -148,6 +149,11 @@ fn kill_descendants(pid: u32) -> Result<()> {
     signal("KILL", &found)
 }
 
+fn find_case(name: &OsStr) -> Result<&'static Case> {
+    let name = name.to_str().context("non-Unicode case name")?;
+    Case::find(name).with_context(|| format!("unknown case {name}"))
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "the standalone verifier reports its case list, progress, and observations to stdout"
@@ -161,10 +167,7 @@ fn run() -> Result<()> {
     if let [flag, case, work] = args.as_slice()
         && flag == "--case-child"
     {
-        let result = run_case(
-            case.to_str().context("non-Unicode case name")?,
-            Path::new(work),
-        )?;
+        let result = run_case(find_case(case)?, Path::new(work))?;
         for observation in result.observations {
             writeln!(io::stdout().lock(), "{observation}")?;
         }
@@ -176,25 +179,21 @@ fn run() -> Result<()> {
             "Usage: brokkr run verify [all | CASE ...]"
         )?;
         for case in CASES {
-            writeln!(io::stdout().lock(), "  {case}")?;
+            writeln!(io::stdout().lock(), "  {}", case.name())?;
         }
         return Ok(());
     }
     let cases = if args.is_empty() || args.as_slice() == ["all"] {
-        CASES.to_vec()
+        CASES.iter().collect()
     } else {
         args.iter()
-            .map(|name| {
-                let name = name.to_str().context("non-Unicode case name")?;
-                ensure!(CASES.contains(&name), "unknown case {name}");
-                Ok(name)
-            })
+            .map(|name| find_case(name))
             .collect::<Result<Vec<_>>>()?
     };
     hodd_test_fixture::interop::restic()
         .context("the verifier checks every case with stock restic")?;
     let mut failures = 0;
-    for case in cases {
+    for case in cases.into_iter().map(Case::name) {
         writeln!(io::stdout().lock(), "RUN  {case}")?;
         match supervise(case) {
             Ok(()) => writeln!(io::stdout().lock(), "PASS {case}")?,

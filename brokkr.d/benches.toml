@@ -37,6 +37,8 @@ params.excludes = { choices = ["none", "heavy"], default = "none", help = "Apply
 params.files = { integer = "u32", min = 1, max = 65536, help = "Limit the recipe to this many files" }
 params.mib = { integer = "u32", min = 1, max = 256, help = "Limit large-mixed-v1 to this many MiB per file" }
 
+# A test in tools/hodd-bench compares the scenarios here, and the limits of cycles, files and mib,
+# with what the programs and fixtures accept.
 [bench.pipeline]
 script_file = "../benches/pipeline/pipeline.lua"
 target = "hodd-bench"

@@ -11,101 +11,37 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# A renamed variable has to fail here. Version 3 would also refuse to read an absent property, and
+# these scripts read optional ones: of restic nodes, journal entries and event records.
+Set-StrictMode -Version 1
 $PSNativeCommandUseErrorActionPreference = $false
+$repoRoot = Split-Path $PSScriptRoot
+Import-Module (Join-Path $PSScriptRoot 'HoddTest.psm1') -Force
+Import-Module (Join-Path $repoRoot 'ps/HoddSmoke.psm1') -Force
+
 $logs = (New-Item -Force -ItemType Directory $LogDirectory).FullName
 $root = (New-Item -ItemType Directory (Join-Path $env:SystemDrive "\hodd-e2e-$([guid]::NewGuid())")).FullName
 $source = Join-Path $root 'source tree'
 $config = Join-Path $root 'hodd config.toml'
 $state = Join-Path $root 'state'
 $passwordFile = Join-Path $root 'repo-password.dpapi'
-$facts = $null
+# The same password for stock restic. Removed at the end of the run.
+$resticPasswordFile = Join-Path $root 'restic-password.txt'
 $restore = Join-Path $root 'restore'
 $password = [guid]::NewGuid().ToString()
 $started = [datetime]::UtcNow
 $taskName = "hodd E2E $([guid]::NewGuid())"
 $taskPath = '\hodd\'
-$taskRunning = 0x41301
-$taskHasNotRun = 0x41303
+# Set by cases that can fail while what reads these still runs, so the readers check them. What
+# only a required case sets is not listed here.
+$facts = $null
 $server = $null
 $held = $null
-$script:failures = 0
-$script:hoddInvocation = 0
-$repoRoot = Split-Path $PSScriptRoot
-Start-Transcript -Path (Join-Path $logs 'e2e.txt') | Out-Null
-. (Join-Path $PSScriptRoot 'hodd-facts.ps1')
-. (Join-Path $repoRoot 'ps/smoke-compare.ps1')
-
-function Test-Case([string]$Name, [scriptblock]$Body) {
-    try {
-        & $Body
-        Write-Host "PASS $Name"
-    } catch {
-        $script:failures++
-        Write-Host "FAIL $Name - $($_ | Out-String)"
-    }
-}
-
-function Invoke-Native([string]$Program, [string[]]$Arguments) {
-    if (-not $Program) { throw 'Required executable is unavailable' }
-    & $Program @Arguments
-    if ($LASTEXITCODE -ne 0) { throw "$Program exited $LASTEXITCODE ($($Arguments -join ' '))" }
-}
-
-function Invoke-LoggedHodd([string]$Label, [string[]]$Arguments, [int]$ExpectedExit = 0) {
-    if (-not $hodd) { throw 'Required hodd executable is unavailable' }
-    $script:hoddInvocation++
-    $prefix = Join-Path $logs ('hodd-{0:D2}-{1}' -f $script:hoddInvocation, $Label)
-    $input | & $hodd @Arguments 2> "$prefix.stderr.txt" |
-        Tee-Object -FilePath "$prefix.stdout.txt"
-    if ($LASTEXITCODE -ne $ExpectedExit) {
-        throw "hodd $Label exited $LASTEXITCODE, expected $ExpectedExit (see $prefix logs)"
-    }
-}
+$longPayload = $null
+$auditSddl = $null
 
 function Invoke-Hodd([string]$Command, [string[]]$Extra = @()) {
-    Invoke-LoggedHodd $Command (@($Command, '--config', $config) + $Extra)
-}
-
-function Get-ReleaseTool([string]$Name, [string]$Version) {
-    $dir = (New-Item -ItemType Directory (Join-Path $root $Name)).FullName
-    $asset = "${Name}_${Version}_windows_amd64.zip"
-    $url = "https://github.com/restic/$Name/releases/download/v$Version"
-    $zip = Join-Path $dir $asset
-    switch ($Name) {
-        'restic' {
-            $versionKey = 'RESTIC_VERSION'
-            $digestKey = 'RESTIC_WINDOWS_AMD64_SHA256'
-        }
-        'rest-server' {
-            $versionKey = 'REST_SERVER_VERSION'
-            $digestKey = 'REST_SERVER_WINDOWS_AMD64_SHA256'
-        }
-        default { throw "No interop pins are defined for $Name" }
-    }
-    $pinLines = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'interop-versions.env') |
-        Where-Object { $_ -match '^[A-Z0-9_]+=' }
-    $pins = ConvertFrom-StringData ($pinLines -join "`n")
-    if ($Version -cne $pins[$versionKey]) {
-        throw "$Name version $Version does not match the interop pin $($pins[$versionKey])"
-    }
-    $expected = $pins[$digestKey]
-    if ($expected -notmatch '^[a-fA-F0-9]{64}$') {
-        throw "Missing or invalid pinned SHA-256 for $asset"
-    }
-
-    $download = Join-Path $dir ".$asset.download"
-    try {
-        Invoke-WebRequest "$url/$asset" -OutFile $download -TimeoutSec 120
-        $actual = (Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash
-        if ($actual -ine $expected) { throw "Pinned SHA-256 verification failed for $asset" }
-        Move-Item -LiteralPath $download -Destination $zip -Force
-    } finally {
-        Remove-Item -LiteralPath $download -Force -ErrorAction SilentlyContinue
-    }
-    Expand-Archive -LiteralPath $zip -DestinationPath $dir
-    $bins = @(Get-ChildItem -LiteralPath $dir -Filter "$Name*.exe" -Recurse)
-    if ($bins.Count -ne 1) { throw "Expected one $Name executable in $asset" }
-    $bins[0].FullName
+    Invoke-LoggedHodd -Exe $hodd -Logs $logs -Label $Command -Arguments (@($Command, '--config', $config) + $Extra)
 }
 
 # Starts an append-only rest-server on the loopback and returns its process and address.
@@ -131,52 +67,14 @@ function Start-RestServer([string]$Label, [string[]]$Options) {
     }
 }
 
-# Every e2e config, the base one and its variants, is rendered here from its inputs. A
-# variant is never a text edit of another config, which would silently do nothing if
-# the other's spelling moved.
-function Write-E2eConfig([string]$Path, [string[]]$Roots, [string]$StateDir,
-    [string]$Runtime = '5m', [string]$Repository = $url, [string]$Extra = '', [string]$Vss = 'required',
-    [string]$WriterPolicy = '"lenient"') {
-    $paths = ($Roots | ForEach-Object { "'$_'" }) -join ', '
-    @"
-version = 1
-[repository]
-url = '$Repository'
-password-file = '$passwordFile'
-password-format = "dpapi"
-[backup]
-paths = [$paths]
-state-dir = '$StateDir'
-vss = "$Vss"
-vss-writers = $WriterPolicy
-max-runtime = "$Runtime"
-cleanup-budget = "30s"
-[status]
-event-log = true
-$Extra
-"@ | Set-Content -LiteralPath $Path
-}
-
 # Facts of a rendered config, checked against what was asked of it.
 function Get-E2eFacts([string]$Path, [string[]]$Roots, [string]$StateDir) {
     $result = Get-HoddConfigFacts $hodd $Path
-    Assert-HoddStateDir $result $StateDir
-    Assert-HoddRoots $result $Roots
+    Assert-HoddConfigFacts $result $Roots $StateDir
     $result
 }
 
-function Read-Status {
-    if (-not $facts) { throw 'No config facts' }
-    Get-Content -LiteralPath $facts.state.status_file -Raw | ConvertFrom-Json
-}
-
-function Assert-Backup($status = (Read-Status)) {
-    if ($status.exit_code -ne 0 -or $status.quality -ne 'complete' -or
-        $status.commit -ne 'committed' -or $status.vss_release -ne 'completed' -or -not $status.snapshot_id) {
-        throw "Expected a complete VSS backup, got $($status | ConvertTo-Json -Depth 12 -Compress)"
-    }
-    $status
-}
+function Read-Status { Read-HoddStatus $facts }
 
 # Read the fixture root node and recurse by subtree ID so names need no path quoting.
 function Read-FixtureNodes([string]$Repository, [string]$Tree, [string]$Parent, [string]$OnlyName, $Nodes) {
@@ -230,7 +128,7 @@ function Get-NodeAccess($Node) {
 }
 
 function Compare-StockResticTree {
-    if (-not $backup.snapshot_id -or -not $longPayload) { throw 'Missing the hodd snapshot or payload fixture' }
+    if (-not $longPayload) { throw 'Missing the payload fixture' }
     $encoding = [Console]::OutputEncoding
     try {
         [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -242,7 +140,7 @@ function Compare-StockResticTree {
         $stockId = ($events | Where-Object message_type -eq 'summary').snapshot_id
         if (-not $stockId) { throw 'Missing stock restic snapshot ID' }
 
-        $parent = '/' + $root.Substring(0, 1) + $root.Substring(2).Replace('\', '/')
+        $parent = ConvertTo-ResticPath $root
         $name = [IO.Path]::GetFileName($source)
         $actual = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
         $expected = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
@@ -310,37 +208,17 @@ function Compare-StockResticTree {
     Write-Host "Compared $($actual.Count) source nodes with stock restic"
 }
 
-# A demand start can verify the action, but it bypasses the scheduler's execution limit.
-# LastRunTime is not always advanced by a demand start that ends quickly: a CI run kept the
-# previous second while LastTaskResult already held the new run's code. For demand starts,
-# -NewRun correlates the scheduler result with the new run's status.
-function Wait-ScheduledTaskRun([datetime]$Previous, [datetime]$Deadline, [scriptblock]$NewRun) {
-    do {
-        $info = Get-ScheduledTaskInfo -TaskName $taskName -TaskPath $taskPath
-        $task = Get-ScheduledTask -TaskName $taskName -TaskPath $taskPath
-        # Ready can be visible while LastTaskResult still says running or not yet run.
-        if ($task.State -eq 'Ready' -and
-            $info.LastTaskResult -notin $taskRunning, $taskHasNotRun) {
-            $finished = if ($NewRun) { & $NewRun $info } else { $info.LastRunTime -gt $Previous }
-            if ($finished) { return $info }
-        }
-        Start-Sleep -Seconds 1
-    } while ((Get-Date) -lt $Deadline)
-    $evidence = if ($NewRun) { 'no fresh status matching the task result' }
-        else { "last run $($info.LastRunTime.ToString('o')), previous $($Previous.ToString('o'))" }
-    throw "Scheduled task did not finish (state $($task.State), last result $($info.LastTaskResult), $evidence)"
-}
-
+# Whether the status belongs to a new run that ended as the task did.
 function Test-ScheduledRunStatus($TaskInfo, [string]$PreviousRunId) {
     $status = Read-Status
-    $status.run_id -and $status.run_id -ne $PreviousRunId -and $status.exit_code -eq $TaskInfo.LastTaskResult
+    [bool]$status.run_id -and $status.run_id -ne $PreviousRunId -and $status.exit_code -eq $TaskInfo.LastTaskResult
 }
 
 function Test-FixtureSmoke {
     $outside = (New-Item -ItemType Directory (Join-Path $root 'configured-root')).FullName
     Set-Content -LiteralPath (Join-Path $outside 'sentinel.txt') -Value 'must stay outside the smoke snapshot'
     $cfg = Join-Path $root 'fixture-smoke.toml'
-    Write-E2eConfig $cfg @($outside) (Join-Path $root 'fixture-smoke-state')
+    Write-HoddTestConfig @configInputs -Path $cfg -Roots $outside -StateDir (Join-Path $root 'fixture-smoke-state')
     # A server with logins, each kept to the prefix of its own name.
     $user = 'fixture-only'
     $secret = "http-$([guid]::NewGuid())"
@@ -397,7 +275,7 @@ function Assert-FixtureSmoke([string[]]$lines, [string[]]$options, [string]$secr
         throw 'The smoke shows an HTTP password in its output or diagnostic zip'
     }
     $status = Get-Content -LiteralPath (Join-Path $unpacked 'logs/SmallBackup-status.json') -Raw | ConvertFrom-Json
-    Assert-Backup $status | Out-Null
+    Assert-CompleteBackup $status
     $json = Invoke-Native $restic ($options + @('snapshots', '--json'))
     $snapshots = ConvertFrom-Json -InputObject ($json -join "`n") -NoEnumerate
     if ($snapshots.Count -ne 1 -or $snapshots[0].id -ne $status.snapshot_id) {
@@ -479,7 +357,8 @@ with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Relay) as server:
         $argv = ConvertTo-Json -Compress -InputObject @(
             (Join-Path $PSHOME 'pwsh.exe'), '-NoProfile', '-NonInteractive', '-File', $hook)
         $backstopState = Join-Path $fixture 'state'
-        Write-E2eConfig $cfg @($source) $backstopState -Repository $relayUrl -Vss 'off' -Extra @"
+        $backstopInputs = $configInputs + @{ Path = $cfg; Roots = $source; StateDir = $backstopState }
+        Write-HoddTestConfig @backstopInputs -Repository $relayUrl -Vss 'off' -Extra @"
 [[hook]]
 name = "arm-rest-stall"
 when = "before-snapshot"
@@ -523,7 +402,11 @@ timeout = "15s"
         $supervisor = Get-Process -Id $parents[0].ProcessId
         $worker = Get-Process -Id $children[0].ProcessId
         Write-Host "Observed scheduled supervisor $($supervisor.Id) and stalled worker $($worker.Id)"
-        $ended = Wait-ScheduledTaskRun $before ($second.AddSeconds(-35))
+        # Two real triggers a while apart, so LastRunTime does advance here.
+        $ended = Wait-HoddTask $taskName $taskPath ($second.AddSeconds(-35) - (Get-Date)) {
+            param($info)
+            $info.LastRunTime -gt $before
+        }
         if ($ended.LastTaskResult -eq 0) { throw 'Expected the scheduler to stop the stalled run' }
         # Every scheduler event for this task, kept for diagnosis. Event 329 (timeout stop)
         # appears when the scheduler has to end the task; a run that exits on the graceful
@@ -546,7 +429,7 @@ timeout = "15s"
         $stalledLast = $entries | Where-Object run_id -eq $stalledId | Select-Object -Last 1
         if (Test-Path -LiteralPath $backstopFacts.state.status_file) {
             Copy-Item -LiteralPath $backstopFacts.state.status_file -Destination (Join-Path $fixtureLogs 'stalled-status.json')
-            $stalled = Get-Content -LiteralPath $backstopFacts.state.status_file -Raw | ConvertFrom-Json
+            $stalled = Read-HoddStatus $backstopFacts
             $published = $backstopFacts.exit_codes.fatal, $backstopFacts.exit_codes.interrupted
             if ($stalled.run_id -ne $stalledId -or $stalled.commit -ne 'not' -or $stalled.snapshot_id -or
                 $stalled.cleanup -ne 'ok' -or $stalled.exit_code -notin $published -or $stalledLast.state -ne 'not') {
@@ -565,11 +448,14 @@ timeout = "15s"
             throw 'Stopped before publishing, yet the scheduler logged no timeout event'
         }
 
-        Write-E2eConfig $cfg @($source) $backstopState -Repository $relayUrl -Vss 'off'
+        Write-HoddTestConfig @backstopInputs -Repository $relayUrl -Vss 'off'
         Remove-Item -LiteralPath $gate
-        $recovered = Wait-ScheduledTaskRun $ended.LastRunTime ($second.AddMinutes(2))
+        $recovered = Wait-HoddTask $taskName $taskPath ($second.AddMinutes(2) - (Get-Date)) {
+            param($info)
+            $info.LastRunTime -gt $ended.LastRunTime
+        }
         if ($recovered.LastTaskResult -ne 0) { throw "Next timed trigger exited $($recovered.LastTaskResult)" }
-        $status = Get-Content -LiteralPath $backstopFacts.state.status_file -Raw | ConvertFrom-Json
+        $status = Read-HoddStatus $backstopFacts
         if ($status.exit_code -ne 0 -or $status.commit -ne 'committed' -or
             $status.quality -ne 'complete' -or -not $status.snapshot_id) {
             throw 'Expected a complete backup on the next timed trigger'
@@ -599,43 +485,43 @@ timeout = "15s"
     }
 }
 
-function Invoke-Sql([string]$Query) {
-    $connection = [System.Data.SqlClient.SqlConnection]::new(
-        'Server=.\SQLEXPRESS;Database=master;Integrated Security=True;Connect Timeout=10')
-    try {
-        $connection.Open()
-        $command = $connection.CreateCommand()
-        $command.CommandText = $Query
-        $command.CommandTimeout = 120
-        $command.ExecuteScalar()
-    } finally {
-        $connection.Dispose()
-    }
+# Restic needs the password of the run in a file. It is read as a line, so nothing else is in it.
+function Write-ResticPasswordFile {
+    Set-Content -LiteralPath $resticPasswordFile -Value $password -Encoding utf8NoBOM
 }
 
-try {
-    Test-Case 'source, repository and state are on NTFS' {
+# A failed setup case ends the run: everything after it would fail for the same reason.
+function Invoke-Setup {
+    Invoke-TestCase -Required 'source, repository and state are on NTFS' {
         $format = [IO.DriveInfo]::new($root).DriveFormat
         if ($format -cne 'NTFS') { throw "$root is on $format" }
     }
 
-    Test-Case 'resolve hodd executable' { $script:hodd = (Resolve-Path -LiteralPath $Exe).Path }
+    Invoke-TestCase -Required 'resolve hodd executable' { $script:hodd = (Resolve-Path -LiteralPath $Exe).Path }
 
-    Test-Case 'download and verify pinned restic and rest-server' {
-        $lines = Get-Content (Join-Path $PSScriptRoot 'interop-versions.env') |
-            Where-Object { $_ -match '^[A-Z0-9_]+=' }
-        $versions = ConvertFrom-StringData ($lines -join "`n")
-        $script:restic = Get-ReleaseTool 'restic' $versions.RESTIC_VERSION
-        $script:restServer = Get-ReleaseTool 'rest-server' $versions.REST_SERVER_VERSION
+    Invoke-TestCase -Required 'download and verify pinned restic and rest-server' {
+        $script:restic = Get-ReleaseTool 'restic' (Join-Path $root 'restic')
+        $script:restServer = Get-ReleaseTool 'rest-server' (Join-Path $root 'rest-server')
     }
 
-    Test-Case 'start append-only loopback rest-server' {
+    Invoke-TestCase -Required 'start append-only loopback rest-server' {
         $plain = Start-RestServer 'rest-server' @('--no-auth', '--path', (Join-Path $root 'repository'))
         $script:server = $plain.process
         $script:url = "rest:http://$($plain.address)/smoke/"
+        # What every config of the run has unless a case says otherwise.
+        $script:configInputs = @{
+            Repository = $url
+            PasswordFile = $passwordFile
+            PasswordFormat = 'dpapi'
+            Vss = 'required'
+            VssWriters = '"lenient"'
+            MaxRuntime = '5m'
+            CleanupBudget = '30s'
+            EventLog = $true
+        }
     }
 
-    Test-Case 'create source tree, explicit DACL, attributes and timestamps' {
+    Invoke-TestCase -Required 'create source tree, explicit DACL, attributes and timestamps' {
         $null = New-Item -ItemType Directory $source
         if (-not $Sql) { Set-SmokeAclProbe $source }
         $null = New-Item -ItemType Directory (Join-Path $source 'nested\deeper') -Force
@@ -653,20 +539,20 @@ try {
     }
 
     if (-not $Sql) {
-        Test-Case 'resolve hodd-fixture executable' {
+        Invoke-TestCase -Required 'resolve hodd-fixture executable' {
             if (-not $FixtureExe) { throw 'Supply -FixtureExe, the hodd-fixture program' }
             $script:fixtureTool = (Resolve-Path -LiteralPath $FixtureExe).Path
         }
 
-        Test-Case 'create permissions without inheritance marks on disk' {
+        Invoke-TestCase 'create permissions without inheritance marks on disk' {
             Invoke-Native $fixtureTool @('unmarked-acl', (Join-Path $source 'unmarked'))
         }
 
-        Test-Case 'set and read a real NTFS extended attribute' {
+        Invoke-TestCase 'set and read a real NTFS extended attribute' {
             Invoke-Native $fixtureTool @('ea-set', $probe)
         }
 
-        Test-Case 'create long Unicode paths, multi-blob payload and links' {
+        Invoke-TestCase 'create long Unicode paths, multi-blob payload and links' {
             $unicode = 'unicode-' + [char]0x00F8 + [char]::ConvertFromUtf32(0x1F642)
             $deep = Join-Path $source (Join-Path ($unicode + ('a' * 100)) ('b' * 120))
             $null = [IO.Directory]::CreateDirectory($deep)
@@ -690,7 +576,7 @@ try {
             [IO.Directory]::SetCreationTimeUtc($directory, [datetime]'2002-03-04T05:06:07Z')
             [IO.Directory]::SetLastWriteTimeUtc($directory, [datetime]'2005-06-07T08:09:10Z')
         }
-        Test-Case 'set an explicit SACL audit rule' {
+        Invoke-TestCase 'set an explicit SACL audit rule' {
             $acl = Get-Acl -LiteralPath $probe -Audit
             $sid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
             $acl.AddAuditRule([Security.AccessControl.FileSystemAuditRule]::new($sid, 'Read', 'Success'))
@@ -700,25 +586,27 @@ try {
         }
     }
 
-    Test-Case 'write VSS-required config and DPAPI password from stdin' {
-        if (-not $url) { throw 'No test repository URL' }
-        $policy = if ($Sql) { '["SqlServerWriter"]' } else { '"lenient"' }
-        Write-E2eConfig $config @($source) $state -WriterPolicy $policy
-        $password | Invoke-LoggedHodd 'password-set' @('password', 'set', '--config', $config)
+    Invoke-TestCase -Required 'write VSS-required config and DPAPI password from stdin' {
+        if ($Sql) { $configInputs.VssWriters = '["SqlServerWriter"]' }
+        Write-HoddTestConfig @configInputs -Path $config -Roots $source -StateDir $state
+        Write-ResticPasswordFile
+        $password | Invoke-LoggedHodd -Exe $hodd -Logs $logs -Label 'password-set' `
+            -Arguments @('password', 'set', '--config', $config)
         # check-config reads the password file, so the facts come after it exists.
         $script:facts = Get-E2eFacts $config @($source) $state
     }
 
-    Test-Case 'hodd init' { Invoke-Hodd 'init' }
-    Test-Case 'hodd check-config' { Invoke-Hodd 'check-config' }
-    if ($Sql) {
-        . (Join-Path $PSScriptRoot 'windows-sql.ps1')
-    } else {
-        Test-Case 'hodd vss-test' { Invoke-Hodd 'vss-test' }
-        Test-Case 'hold source file with share mode zero' {
+    Invoke-TestCase -Required 'hodd init' { Invoke-Hodd 'init' }
+    Invoke-TestCase 'hodd check-config' { Invoke-Hodd 'check-config' }
+}
+
+# hodd's own backup while a file is locked. Every later check of a snapshot needs this one.
+function Invoke-FirstBackup {
+    try {
+        Invoke-TestCase 'hold source file with share mode zero' {
             $script:held = [IO.File]::Open((Join-Path $source 'locked.txt'), 'Open', 'ReadWrite', 'None')
         }
-        Test-Case 'hodd backup --dry-run' {
+        Invoke-TestCase 'hodd backup --dry-run' {
             try {
                 Invoke-Hodd 'backup' @('--dry-run')
                 $result = Read-Status
@@ -727,246 +615,275 @@ try {
                     throw 'Expected a clean dry run with an aborted VSS set'
                 }
             } finally {
-                if ($facts -and (Test-Path -LiteralPath $facts.state.status_file)) {
+                if (Test-Path -LiteralPath $facts.state.status_file) {
                     Copy-Item -LiteralPath $facts.state.status_file -Destination (Join-Path $logs 'dry-run-status.json')
                 }
             }
         }
-        Test-Case 'hodd backup while a source file is locked' {
+        Invoke-TestCase -Required 'hodd backup while a source file is locked' {
             if (-not $held) { throw 'The exclusive handle was not acquired' }
             [IO.File]::SetLastAccessTimeUtc($probe, [datetime]'2011-12-13T14:15:16Z')
             Invoke-Hodd 'backup' @('-v')
-            $script:backup = Assert-Backup
-            # The worker's debug line proves its stderr reaches the run log through the
-            # supervisor's relay, tagged with the run.
-            $runLog = Get-Content -Raw -LiteralPath (Join-Path $facts.state.runs "$($backup.run_id)\hodd.log")
-            if ($runLog -notmatch "run $($backup.run_id) hodd\[\d+\] debug: worker: running job for run") {
-                throw 'Run log has no relayed worker line'
-            }
+            $status = Read-Status
+            Assert-CompleteBackup $status
+            $script:backup = $status
+        }
+    } finally {
+        if ($held) { $held.Dispose(); $script:held = $null }
+        # A case of its own, so that it neither hides a failed backup nor ends the group.
+        Invoke-TestCase 'keep the status of the backup' {
             Copy-Item -LiteralPath $facts.state.status_file -Destination (Join-Path $logs 'backup-status.json')
         }
-        if ($held) { $held.Dispose(); $held = $null }
-        Test-Case 'hodd status' { Invoke-Hodd 'status' @('--json') }
-        Test-Case 'hodd snapshots' { Invoke-Hodd 'snapshots' @('--json') }
-        . (Join-Path $PSScriptRoot 'windows-cache.ps1')
+    }
+    # The worker's debug line proves its stderr reaches the run log through the supervisor's
+    # relay, tagged with the run. The e2e test of the hodd crate looks for the start of the same
+    # line, so most new wordings fail on Linux first.
+    Invoke-TestCase 'run log has the relayed worker line' {
+        $runLog = Get-Content -Raw -LiteralPath (Join-Path $facts.state.runs "$($backup.run_id)\hodd.log")
+        if ($runLog -notmatch "run $($backup.run_id) hodd\[\d+\] debug: worker: running job for run $($backup.run_id)") {
+            throw 'Run log has no relayed worker line'
+        }
+    }
+}
 
-        $resticPasswordFile = Join-Path $root 'restic-password.txt'
+function Invoke-RestoreCases {
+    Invoke-TestCase -Required 'stock restic restore' {
+        New-SmokeRestoreTarget $restore $source
+        Invoke-Native $restic @('--repo', $url, '--password-file', $resticPasswordFile, 'restore', $backup.snapshot_id, '--target', $restore)
+        $script:restoredSource = Get-ResticRestorePath $restore $source
+        $script:restoredAccess = [IO.File]::GetLastAccessTimeUtc(
+            (Join-Path $restoredSource 'nested\deeper\metadata.txt'))
+    }
+    Invoke-TestCase 'restored long Unicode paths, payload bytes and link targets' {
+        Compare-SmokeTree $source $restoredSource -Contents -Links
+    }
+    Invoke-TestCase 'restored owner, group and DACL against different defaults' {
+        Compare-SmokeTree $source $restoredSource -Acl -Links
+    }
+    Invoke-TestCase 'restored attributes and timestamps' {
+        foreach ($relative in 'nested\deeper', 'nested\deeper\metadata.txt') {
+            $original = Get-Item -LiteralPath (Join-Path $source $relative) -Force
+            $restored = Get-Item -LiteralPath (Join-Path $restoredSource $relative) -Force
+            foreach ($property in 'Attributes', 'CreationTimeUtc', 'LastWriteTimeUtc') {
+                if ($original.$property -ne $restored.$property) {
+                    throw "$property differs at $relative - source $($original.$property), restore $($restored.$property)"
+                }
+            }
+        }
+        # Like stock restic by default, hodd records mtime in the atime field.
+        if ($script:restoredAccess -ne [IO.File]::GetLastWriteTimeUtc($probe)) {
+            throw "Restored last-access time differs from recorded mtime - $script:restoredAccess"
+        }
+    }
+    Invoke-TestCase 'restored SACL' {
+        if (-not $auditSddl) { throw 'No explicit audit fixture' }
+        $copy = Join-Path $restoredSource 'nested\deeper\metadata.txt'
+        $actual = (Get-Acl -LiteralPath $copy -Audit).GetSecurityDescriptorSddlForm('Audit')
+        if ($actual -cne $auditSddl) { throw "SACL differs - source $auditSddl, restore $actual" }
+    }
+    Invoke-TestCase 'restored extended attribute' {
+        Invoke-Native $fixtureTool @('ea-check', (Join-Path $restoredSource 'nested\deeper\metadata.txt'))
+    }
+}
+
+function Invoke-ScheduledCases {
+    Invoke-TestCase -Required 'register and run scheduled backup as SYSTEM' {
+        $previousRunId = (Read-Status).run_id
+        & (Join-Path $repoRoot 'ps/register-task.ps1') -At ((Get-Date).AddHours(8).ToString('HH:mm')) `
+            -Exe $hodd -Config $config -TaskName $taskName -TaskPath $taskPath
+        Start-ScheduledTask -TaskName $taskName -TaskPath $taskPath
+        # LastRunTime is not always advanced by a demand start that ends quickly, so the new run
+        # is known by its status.
+        $info = Wait-HoddTask $taskName $taskPath (New-TimeSpan -Minutes 6) {
+            param($taskInfo)
+            Test-ScheduledRunStatus $taskInfo $previousRunId
+        }
+        if ($info.LastTaskResult -ne 0) { throw "Task exit $($info.LastTaskResult)" }
+        $status = Read-Status
+        if (-not $status.run_id -or $status.run_id -eq $previousRunId) { throw 'Expected fresh scheduled status' }
+        Assert-CompleteBackup $status
+        $script:scheduled = $status
+    }
+
+    Invoke-TestCase 'scheduled backup reuses the unchanged source' {
+        # Nothing changed since the first backup, so its files are reused from one shadow copy
+        # to the next, under another account.
+        $counts = $scheduled.summary
+        if ($scheduled.parent_id -ne $backup.snapshot_id -or
+            $counts.files_new -ne 0 -or $counts.files_changed -ne 0 -or
+            $counts.files_unmodified -ne $backup.summary.total_files_processed) {
+            throw "Expected every file reused from $($backup.snapshot_id), got parent $($scheduled.parent_id) and $($counts | ConvertTo-Json -Compress)"
+        }
+        # The folder above the source is recorded too, and this script writes to it between the
+        # backups. So some data is added, but the tree of the source has to be the same one.
+        $parent = ConvertTo-ResticPath $root
+        $name = [IO.Path]::GetFileName($source)
+        $trees = foreach ($id in $backup.snapshot_id, $scheduled.snapshot_id) {
+            $nodes = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+            Read-FixtureNodes $url "${id}:$parent" '' $name $nodes
+            $nodes["/$name"].subtree
+        }
+        if ($trees.Count -ne 2 -or $trees[0] -cne $trees[1]) {
+            throw "The unchanged source has different trees - $($trees -join ', ')"
+        }
+    }
+
+    Invoke-TestCase 'scheduled run log has the finish of the run' {
+        $runLog = Get-Content -Raw -LiteralPath (Join-Path $facts.state.runs "$($scheduled.run_id)\hodd.log")
+        if ($runLog -notmatch "run $($scheduled.run_id) hodd\[\d+\] info: finished: exit 0") {
+            throw 'Scheduled run log has no finish record for its run'
+        }
+    }
+
+    Invoke-TestCase 'Application event renders scheduled status JSON' {
+        $provider = $facts.event_log.source
+        $eventLogName = $facts.event_log.log
+        if (-not $provider -or -not $eventLogName) { throw 'No event source or log in config facts' }
+        $record = Get-WinEvent -FilterHashtable @{ LogName = $eventLogName; StartTime = $started } -ErrorAction Stop |
+            Where-Object { $_.ProviderName -eq $provider -and $_.Properties.Value -like "*$($scheduled.run_id)*" } |
+            Select-Object -First 1
+        if (-not $record) { throw "No event for run $($scheduled.run_id)" }
+        $message = $record.Message
+        $message | Set-Content (Join-Path $logs 'scheduled-event.txt')
+        $rendered = $message | ConvertFrom-Json -ErrorAction Stop
+        if ($rendered.run_id -ne $scheduled.run_id -or $rendered.snapshot_id -ne $scheduled.snapshot_id) {
+            throw 'Rendered event does not match status.json'
+        }
+    }
+
+    Invoke-TestCase 'scheduled backup refuses an outgrown registration before hooks' {
+        $marker = Join-Path $root 'after-hook-ran'
+        $hook = Join-Path $root 'after.ps1'
+        "Set-Content -LiteralPath '$marker' -Value 'ran'" | Set-Content -LiteralPath $hook
+        $argv = ConvertTo-Json -Compress -InputObject @(
+            (Join-Path $PSHOME 'pwsh.exe'), '-NoProfile', '-NonInteractive', '-File', $hook)
         try {
-            Set-Content -LiteralPath $resticPasswordFile -Value $password -Encoding utf8NoBOM
-            Test-Case 'fixture-only smoke backs up and restores just the probe' { Test-FixtureSmoke }
-            Test-Case 'stock restic check --read-data' {
-                Invoke-Native $restic @('--repo', $url, '--password-file', $resticPasswordFile, 'check', '--read-data')
-            }
-            Test-Case 'whole source tree nodes agree with stock restic' {
-                Compare-StockResticTree
-            }
-            Test-Case 'stock restic restore' {
-                if (-not $backup.snapshot_id) { throw 'No successful backup snapshot' }
-                New-SmokeRestoreTarget $restore $source
-                Invoke-Native $restic @('--repo', $url, '--password-file', $resticPasswordFile, 'restore', $backup.snapshot_id, '--target', $restore)
-                $script:restoredSource = Join-Path $restore ($source.Substring(0, 1) + $source.Substring(2))
-                $script:restoredAccess = [IO.File]::GetLastAccessTimeUtc(
-                    (Join-Path $restoredSource 'nested\deeper\metadata.txt'))
-            }
-        } finally {
-            if (Test-Path -LiteralPath $resticPasswordFile) {
-                Remove-Item -LiteralPath $resticPasswordFile -Force
-            }
-        }
-        Test-Case 'restored long Unicode paths, payload bytes and link targets' {
-            if (-not $restoredSource) { throw 'No restored tree' }
-            Compare-SmokeTree $source $restoredSource -Contents -Links
-        }
-        Test-Case 'restored owner, group and DACL against different defaults' {
-            if (-not $restoredSource) { throw 'No restored tree' }
-            Compare-SmokeTree $source $restoredSource -Acl -Links
-        }
-        Test-Case 'restored attributes and timestamps' {
-            if (-not $restoredSource) { throw 'No restored tree' }
-            foreach ($relative in 'nested\deeper', 'nested\deeper\metadata.txt') {
-                $original = Get-Item -LiteralPath (Join-Path $source $relative) -Force
-                $restored = Get-Item -LiteralPath (Join-Path $restoredSource $relative) -Force
-                foreach ($property in 'Attributes', 'CreationTimeUtc', 'LastWriteTimeUtc') {
-                    if ($original.$property -ne $restored.$property) {
-                        throw "$property differs at $relative - source $($original.$property), restore $($restored.$property)"
-                    }
-                }
-            }
-            # Like stock restic by default, hodd records mtime in the atime field.
-            if ($script:restoredAccess -ne [IO.File]::GetLastWriteTimeUtc($probe)) {
-                throw "Restored last-access time differs from recorded mtime - $script:restoredAccess"
-            }
-        }
-        Test-Case 'restored SACL' {
-            if (-not $restoredSource -or -not $auditSddl) { throw 'No restored tree or explicit audit fixture' }
-            $copy = Join-Path $restoredSource 'nested\deeper\metadata.txt'
-            $actual = (Get-Acl -LiteralPath $copy -Audit).GetSecurityDescriptorSddlForm('Audit')
-            if ($actual -cne $auditSddl) { throw "SACL differs - source $auditSddl, restore $actual" }
-        }
-        Test-Case 'restored extended attribute' {
-            if (-not $restoredSource) { throw 'No restored tree' }
-            Invoke-Native $fixtureTool @('ea-check', (Join-Path $restoredSource 'nested\deeper\metadata.txt'))
-        }
-
-        Test-Case 'register and run scheduled backup as SYSTEM' {
-            $previousRunId = (Read-Status).run_id
-            & (Join-Path $repoRoot 'ps/register-task.ps1') -At ((Get-Date).AddHours(8).ToString('HH:mm')) `
-                -Exe $hodd -Config $config -TaskName $taskName -TaskPath $taskPath
-            Start-ScheduledTask -TaskName $taskName -TaskPath $taskPath
-            $info = Wait-ScheduledTaskRun -Deadline ((Get-Date).AddMinutes(6)) -NewRun {
-                param($taskInfo)
-                Test-ScheduledRunStatus $taskInfo $previousRunId
-            }
-            if ($info.LastTaskResult -ne 0) { throw "Task exit $($info.LastTaskResult)" }
-            $status = Read-Status
-            if (-not $status.run_id -or $status.run_id -eq $previousRunId) { throw 'Expected fresh scheduled status' }
-            $script:scheduled = Assert-Backup $status
-            # Nothing changed since the first backup, so its files are reused from one shadow copy
-            # to the next, under another account.
-            $counts = $status.summary
-            if (-not $backup.snapshot_id -or $status.parent_id -ne $backup.snapshot_id -or
-                $counts.files_new -ne 0 -or $counts.files_changed -ne 0 -or
-                $counts.files_unmodified -ne $backup.summary.total_files_processed) {
-                throw "Expected every file reused from $($backup.snapshot_id), got parent $($status.parent_id) and $($counts | ConvertTo-Json -Compress)"
-            }
-            # The folder above the source is recorded too, and this script writes to it between the
-            # backups. So some data is added, but the tree of the source has to be the same one.
-            Set-Content -LiteralPath $resticPasswordFile -Value $password -Encoding utf8NoBOM
-            try {
-                $parent = '/' + $root.Substring(0, 1) + $root.Substring(2).Replace('\', '/')
-                $name = [IO.Path]::GetFileName($source)
-                $trees = foreach ($id in $backup.snapshot_id, $status.snapshot_id) {
-                    $nodes = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
-                    Read-FixtureNodes $url "${id}:$parent" '' $name $nodes
-                    $nodes["/$name"].subtree
-                }
-            } finally {
-                Remove-Item -LiteralPath $resticPasswordFile -Force
-            }
-            if ($trees.Count -ne 2 -or $trees[0] -cne $trees[1]) {
-                throw "The unchanged source has different trees - $($trees -join ', ')"
-            }
-            # The production action records its finish in the run log.
-            $runLog = Get-Content -Raw -LiteralPath (Join-Path $facts.state.runs "$($status.run_id)\hodd.log")
-            if ($runLog -notmatch "run $($status.run_id) hodd\[\d+\] info: finished: exit 0") {
-                throw 'Scheduled run log has no finish record for its run'
-            }
-        }
-
-        Test-Case 'Application event renders scheduled status JSON' {
-            if (-not $scheduled) { throw 'No successful scheduled run status' }
-            $provider = $facts.event_log.source
-            $eventLogName = $facts.event_log.log
-            if (-not $provider -or -not $eventLogName) { throw 'No event source or log in config facts' }
-            $record = Get-WinEvent -FilterHashtable @{ LogName = $eventLogName; StartTime = $started } -ErrorAction Stop |
-                Where-Object { $_.ProviderName -eq $provider -and $_.Properties.Value -like "*$($scheduled.run_id)*" } |
-                Select-Object -First 1
-            if (-not $record) { throw "No event for run $($scheduled.run_id)" }
-            $message = $record.Message
-            $message | Set-Content (Join-Path $logs 'scheduled-event.txt')
-            $rendered = $message | ConvertFrom-Json -ErrorAction Stop
-            if ($rendered.run_id -ne $scheduled.run_id -or $rendered.snapshot_id -ne $scheduled.snapshot_id) {
-                throw 'Rendered event does not match status.json'
-            }
-        }
-
-        Test-Case 'scheduled backup refuses an outgrown registration before hooks' {
-            if (-not $scheduled) { throw 'No successful baseline for the existing registration' }
-            $marker = Join-Path $root 'after-hook-ran'
-            $hook = Join-Path $root 'after.ps1'
-            "Set-Content -LiteralPath '$marker' -Value 'ran'" | Set-Content -LiteralPath $hook
-            $argv = ConvertTo-Json -Compress -InputObject @(
-                (Join-Path $PSHOME 'pwsh.exe'), '-NoProfile', '-NonInteractive', '-File', $hook)
-            try {
-                Write-E2eConfig $config @($source) $state '6m' $url @"
+            Write-HoddTestConfig @configInputs -Path $config -Roots $source -StateDir $state -MaxRuntime '6m' -Extra @"
 [[hook]]
 name = "after"
 when = "always-after"
 command = $argv
 timeout = "15s"
 "@
-                $grown = Get-E2eFacts $config @($source) $state
-                Start-ScheduledTask -TaskName $taskName -TaskPath $taskPath
-                # The refusal publishes status under a run id of its own.
-                $info = Wait-ScheduledTaskRun -Deadline ((Get-Date).AddSeconds(45)) -NewRun {
-                    param($taskInfo)
-                    Test-ScheduledRunStatus $taskInfo $scheduled.run_id
-                }
-                $status = Read-Status
-                $status | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $logs 'scheduled-refusal.json')
-                $needed = [regex]::Escape("at least $($grown.task_time_limit_minutes) min")
-                $registered = [regex]::Escape("$($facts.task_time_limit_minutes) min")
-                if ($info.LastTaskResult -ne $grown.exit_codes.fatal -or
-                    $status.exit_code -ne $grown.exit_codes.fatal -or
-                    -not $status.run_id -or $status.run_id -eq $scheduled.run_id -or
-                    $status.commit -ne 'not' -or $status.host -or
-                    $status.last_success.snapshot_id -ne $scheduled.snapshot_id -or $status.hooks -or
-                    (Test-Path -LiteralPath $marker) -or
-                    ($status | ConvertTo-Json -Depth 12 -Compress) -notmatch
-                        "$needed, but the task was registered with $registered") {
-                    throw 'Expected a fresh fatal time-limit refusal with no hooks and the prior snapshot preserved'
-                }
-                $journalEntry = Get-Content -LiteralPath $facts.state.journal |
-                    ForEach-Object { $_ | ConvertFrom-Json } |
-                    Where-Object run_id -eq $status.run_id | Select-Object -Last 1
-                if ($journalEntry.state -ne 'not') { throw 'Expected the refusal to be journaled as not committed' }
-            } finally {
-                Write-E2eConfig $config @($source) $state
+            $grown = Get-E2eFacts $config @($source) $state
+            Start-ScheduledTask -TaskName $taskName -TaskPath $taskPath
+            # The refusal publishes status under a run id of its own.
+            $info = Wait-HoddTask $taskName $taskPath (New-TimeSpan -Seconds 45) {
+                param($taskInfo)
+                Test-ScheduledRunStatus $taskInfo $scheduled.run_id
             }
-        }
-
-        Test-Case 'worker and hook process lifecycle' {
-            # The hook cases run the release exe; only the worker-hang cases need the driver.
-            if (-not $DriverExe) { throw 'Supply -DriverExe, the hodd-test driver' }
-            if (-not $fixtureTool) { throw 'No hodd-fixture executable' }
-            $driver = (Resolve-Path -LiteralPath $DriverExe).Path
-            $ps = Join-Path $PSHOME 'pwsh.exe'
-            $scriptFile = Join-Path $PSScriptRoot 'windows-lifecycle.ps1'
-            # Whatever started this script may ignore Ctrl-C, which the supervisors would inherit.
-            $arguments = "run-with-ctrl-c `"$ps`" -NoProfile -NonInteractive -File `"$scriptFile`" " +
-                "-Exe `"$hodd`" -DriverExe `"$driver`" -FixtureExe `"$fixtureTool`" -Root `"$root`" -Logs `"$logs`""
-            $output = Join-Path $logs 'lifecycle.txt'
-            $harness = Start-Process -FilePath $fixtureTool -ArgumentList $arguments -PassThru `
-                -RedirectStandardOutput $output -RedirectStandardError (Join-Path $logs 'lifecycle.stderr.txt')
-            try {
-                $finished = $harness.WaitForExit(480000)
-                Get-Content -LiteralPath $output
-                if (-not $finished) { throw 'Lifecycle harness timed out' }
-                if ($harness.ExitCode -ne 0) { throw "Lifecycle harness exited $($harness.ExitCode)" }
-            } finally {
-                if (-not $harness.HasExited) { $harness.Kill($true) }
-                $harness.Dispose()
+            $status = Read-Status
+            $status | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $logs 'scheduled-refusal.json')
+            $needed = [regex]::Escape("at least $($grown.task_time_limit_minutes) min")
+            $registered = [regex]::Escape("$($facts.task_time_limit_minutes) min")
+            if ($info.LastTaskResult -ne $grown.exit_codes.fatal -or
+                $status.exit_code -ne $grown.exit_codes.fatal -or
+                -not $status.run_id -or $status.run_id -eq $scheduled.run_id -or
+                $status.commit -ne 'not' -or $status.host -or
+                $status.last_success.snapshot_id -ne $scheduled.snapshot_id -or $status.hooks -or
+                (Test-Path -LiteralPath $marker) -or
+                ($status | ConvertTo-Json -Depth 12 -Compress) -notmatch
+                    "$needed, but the task was registered with $registered") {
+                throw 'Expected a fresh fatal time-limit refusal with no hooks and the prior snapshot preserved'
             }
+            $journalEntry = Get-Content -LiteralPath $facts.state.journal |
+                ForEach-Object { $_ | ConvertFrom-Json } |
+                Where-Object run_id -eq $status.run_id | Select-Object -Last 1
+            if ($journalEntry.state -ne 'not') { throw 'Expected the refusal to be journaled as not committed' }
+        } finally {
+            Write-HoddTestConfig @configInputs -Path $config -Roots $source -StateDir $state
         }
+    }
+}
 
-        Test-Case 'Task Scheduler time limit ends the supervisor and worker and allows the next timed trigger' {
-            Test-ScheduledBackstop
+function Invoke-BackupCases {
+    Invoke-FirstBackup
+    Invoke-TestCase 'hodd status' { Invoke-Hodd 'status' @('--json') }
+    Invoke-TestCase 'hodd snapshots' { Invoke-Hodd 'snapshots' @('--json') }
+    & (Join-Path $PSScriptRoot 'windows-cache.ps1') -Hodd $hodd -Config $config -CacheDirectory $facts.state.cache `
+        -SnapshotId $backup.snapshot_id -ConfigInputs $configInputs -Source $source -Root $root -Logs $logs
+    Invoke-TestCase 'stock restic check --read-data' {
+        Invoke-Native $restic @('--repo', $url, '--password-file', $resticPasswordFile, 'check', '--read-data')
+    }
+    Invoke-TestCase 'whole source tree nodes agree with stock restic' { Compare-StockResticTree }
+    Invoke-TestGroup 'the restored tree checks' { Invoke-RestoreCases }
+    Invoke-TestGroup 'the scheduled backup checks' { Invoke-ScheduledCases }
+}
+
+function Invoke-ProcessCases {
+    Invoke-TestCase 'worker and hook process lifecycle' {
+        # The hook cases run the release exe; only the worker-hang cases need the driver.
+        if (-not $DriverExe) { throw 'Supply -DriverExe, the hodd-test driver' }
+        $driver = (Resolve-Path -LiteralPath $DriverExe).Path
+        $ps = Join-Path $PSHOME 'pwsh.exe'
+        $scriptFile = Join-Path $PSScriptRoot 'windows-lifecycle.ps1'
+        # Whatever started this script may ignore Ctrl-C, which the supervisors would inherit.
+        $arguments = "run-with-ctrl-c `"$ps`" -NoProfile -NonInteractive -File `"$scriptFile`" " +
+            "-Exe `"$hodd`" -DriverExe `"$driver`" -FixtureExe `"$fixtureTool`" -Root `"$root`" -Logs `"$logs`""
+        $output = Join-Path $logs 'lifecycle.txt'
+        $harness = Start-Process -FilePath $fixtureTool -ArgumentList $arguments -PassThru `
+            -RedirectStandardOutput $output -RedirectStandardError (Join-Path $logs 'lifecycle.stderr.txt')
+        try {
+            $finished = $harness.WaitForExit(480000)
+            Get-Content -LiteralPath $output
+            if (-not $finished) { throw 'Lifecycle harness timed out' }
+            if ($harness.ExitCode -ne 0) { throw "Lifecycle harness exited $($harness.ExitCode)" }
+        } finally {
+            if (-not $harness.HasExited) { $harness.Kill($true) }
+            $harness.Dispose()
         }
+    }
+
+    Invoke-TestCase 'Task Scheduler time limit ends the supervisor and worker and allows the next timed trigger' {
+        Test-ScheduledBackstop
+    }
+}
+
+Start-Transcript -Path (Join-Path $logs 'e2e.txt') | Out-Null
+try {
+    Invoke-TestGroup 'the run' {
+        Invoke-Setup
+        if ($Sql) {
+            & (Join-Path $PSScriptRoot 'windows-sql.ps1') -Hodd $hodd -Config $config -ConfigInputs $configInputs `
+                -Source $source -StateDir $state -Restic $restic -RepositoryUrl $url `
+                -ResticPasswordFile $resticPasswordFile -Restore $restore -Root $root -Logs $logs
+            return
+        }
+        Invoke-TestCase 'hodd vss-test' { Invoke-Hodd 'vss-test' }
+        Invoke-TestGroup 'the checks of a backup' { Invoke-BackupCases }
+        Invoke-TestCase 'fixture-only smoke backs up and restores just the probe' { Test-FixtureSmoke }
+        Invoke-ProcessCases
     }
 } finally {
-    if ($held) { $held.Dispose() }
-    Test-Case 'collect run status and logs' {
-        if (-not $facts) { throw 'No config facts; the state directory was not collected' }
-        foreach ($path in @($facts.state.status_file, $facts.state.runs)) {
-            if (Test-Path -LiteralPath $path) { Copy-Item -LiteralPath $path -Destination $logs -Recurse -Force }
+    try {
+        if ($facts) {
+            Invoke-TestCase 'collect run status and logs' {
+                foreach ($path in @($facts.state.status_file, $facts.state.runs)) {
+                    if (Test-Path -LiteralPath $path) { Copy-Item -LiteralPath $path -Destination $logs -Recurse -Force }
+                }
+            }
         }
-    }
-    Test-Case 'export Windows events' {
-        $milliseconds = [long]([datetime]::UtcNow - $started).TotalMilliseconds + 1000
-        $query = "*[System[TimeCreated[timediff(@SystemTime) <= $milliseconds]]]"
-        foreach ($channel in 'Application', 'System') {
-            Invoke-Native 'wevtutil.exe' @('epl', $channel, (Join-Path $logs "$channel.evtx"), "/q:$query", '/ow:true')
+        Invoke-TestCase 'export Windows events' {
+            $milliseconds = [long]([datetime]::UtcNow - $started).TotalMilliseconds + 1000
+            $query = "*[System[TimeCreated[timediff(@SystemTime) <= $milliseconds]]]"
+            foreach ($channel in 'Application', 'System') {
+                Invoke-Native 'wevtutil.exe' @('epl', $channel, (Join-Path $logs "$channel.evtx"), "/q:$query", '/ow:true')
+            }
         }
-    }
-    Test-Case 'clean up scheduled task' {
-        $task = Get-ScheduledTask -TaskName $taskName -TaskPath $taskPath -ErrorAction SilentlyContinue
-        if ($task) {
-            if ($task.State -in 'Running', 'Queued') { $task | Stop-ScheduledTask }
-            $task | Unregister-ScheduledTask -Confirm:$false
+        Invoke-TestCase 'clean up scheduled task' {
+            $task = Get-ScheduledTask -TaskName $taskName -TaskPath $taskPath -ErrorAction SilentlyContinue
+            if ($task) {
+                if ($task.State -in 'Running', 'Queued') { $task | Stop-ScheduledTask }
+                $task | Unregister-ScheduledTask -Confirm:$false
+            }
         }
+        Invoke-TestCase 'stop the server and remove the password file' {
+            Remove-Item -LiteralPath $resticPasswordFile -Force -ErrorAction Ignore
+            if ($server -and -not $server.HasExited) { $server.Kill() }
+        }
+    } finally {
+        Stop-Transcript | Out-Null
     }
-    if ($server -and -not $server.HasExited) { $server.Kill() }
-    Stop-Transcript | Out-Null
 }
-if ($script:failures) { exit 1 }
+if (Get-TestFailureCount) { exit 1 }
 exit 0

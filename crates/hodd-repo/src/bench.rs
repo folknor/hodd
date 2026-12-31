@@ -4,4 +4,4 @@
 mod edges;
 mod pipeline;
 
-pub use pipeline::run_pipeline;
+pub use pipeline::{MAX_CYCLES, Scenario, run_pipeline};

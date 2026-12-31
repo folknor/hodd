@@ -10,8 +10,10 @@
         # Private functions of a script, never exported as cmdlets.
         'PSUseShouldProcessForStateChangingFunctions'
         'PSUseSingularNouns'
-        # Both judge one scope at a time. The scripts read parameters inside functions and share
-        # variables with the files they dot-source, so every report was false.
+        # The modules are only for the scripts of this repository. Comments document them.
+        'PSProvideCommentHelp'
+        # Both judge one scope at a time. The scripts read parameters inside functions and script
+        # blocks, so every report was false.
         'PSReviewUnusedParameter'
         'PSUseDeclaredVarsMoreThanAssignments'
     )
